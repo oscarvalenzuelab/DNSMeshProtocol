@@ -7,8 +7,24 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-17 — Nodes that update themselves
+
+A node can now install new releases by itself, and goes back to the old
+version when the new one does not work. It is off until an operator turns it
+on with `deploy/auto-update/setup.sh`. See
+[Automatic updates](docs/deployment/auto-update.md).
+
 ### Added
 
+- `deploy/auto-update/`: the updater, its setup script and systemd units,
+  for native and Docker nodes. It only installs a release signed with the
+  project's key, waits a day by default, checks the node for two minutes
+  after the switch, and goes back if it is not healthy. It survives a power
+  cut at any step. Closes #221.
+- `requirements-node.lock`: hashed pins for what a node installs.
+- `scripts/release/sign_node_release.py` signs a release for nodes. CI
+  checks every change to the signed file, and a scheduled job opens an
+  issue when one of our nodes is late with a release.
 - Heartbeat worker can now refresh its seed-zone list from a public
   URL on a slow schedule (default: every 6 hours, fetched lazily
   alongside the regular harvest cycle). Operators can override the
@@ -26,6 +42,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Fixed
 
+- A node refuses to start on a record database from a newer version, and
+  never lowers its version, so going back to an older release can not
+  damage it.
+- A failed TSIG check is answered with an RFC 8945 error record.
 - Answers over TCP are no longer held to the UDP buffer size that a
   resolver names in its query (often 1232 bytes). Bigger ones came
   back as SERVFAIL, so prekeys could not be read through such a
@@ -33,6 +53,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ### Security
 
+- dnspython 2.9.2 in the lockfiles, for CVE-2026-128089 (excessive memory and
+  CPU use). On Python 3.10 dnspython 2.9 is not available, so nodes there
+  still use 2.8.0. Use Python 3.11 or newer.
 - Public-seed fetcher now refuses HTTP redirects. The SSRF screen
   added in #79 only validates the original URL; without this fix
   a hostile public HTTPS seed host could 302 to a private / loopback
