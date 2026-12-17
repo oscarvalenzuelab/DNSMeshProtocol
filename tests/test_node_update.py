@@ -694,7 +694,7 @@ class TestPowerCut:
             world = scene(fault)
             reboot = dice.random() < 0.7
             if self.cut(world, dice.randrange(1, 400), reboot, world.run) and reboot:
-                while self.boot(world, dice.randrange(1, 80)):
+                while self.boot(world, dice.randrange(1, 400)):
                     second_cuts += 1
             world.node.write()
             reboot = dice.random() < 0.7
