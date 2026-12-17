@@ -69,6 +69,11 @@ jobs:
         # later if we want to gate only on HIGH/CRITICAL.
         run: pip-audit -r requirements.lock --strict
 
+      - name: Audit node lockfile
+        # Covers the pins for the Python version this job runs on. On Python
+        # 3.10 the newest dnspython is 2.8.0, which has known holes and no fix.
+        run: pip-audit -r requirements-node.lock --strict
+
       - name: Audit dev lockfile
         run: pip-audit -r requirements-dev.lock --strict
 

@@ -47,6 +47,29 @@ jobs:
         # is covered by the separate `docker` job below.
         run: pytest --ignore=tests/test_docker_integration.py -v
 
+  node-lock:
+    name: node lockfile installs (py${{ matrix.python }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # What Ubuntu 22.04 and 24.04 ship. zfec has no wheel for 3.14 yet.
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Install the way a node does
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --only-binary :all: \
+            --require-hashes -r requirements-node.lock
+          "$RUNNER_TEMP/venv/bin/pip" install --no-deps .
+          cd "$RUNNER_TEMP" && venv/bin/python -c "import dmp.server.node"
+
   lint:
     name: lint + type-check
     runs-on: ubuntu-latest

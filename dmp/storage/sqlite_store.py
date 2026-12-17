@@ -52,6 +52,12 @@ CREATE INDEX IF NOT EXISTS idx_records_name    ON records(name);
 CREATE INDEX IF NOT EXISTS idx_records_expires ON records(expires_at);
 """
 
+# Raise this whenever the schema changes in a way older code cannot read.
+# A node that updates itself relies on it: going back to the previous version
+# only works if that version refuses a database it does not understand.
+# Databases written before this existed carry 0 and have the same layout as 1.
+_SCHEMA_VERSION = 1
+
 
 def _hash_value(value: str) -> str:
     """SHA-256 hex digest of a TXT value. Stable across nodes.
@@ -100,10 +106,25 @@ class SqliteMailboxStore(DNSRecordStore):
         self._conn = sqlite3.connect(
             db_path, isolation_level=None, check_same_thread=False
         )
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.executescript(_SCHEMA)
-        self._migrate()
+        try:
+            self._refuse_newer_schema()
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(_SCHEMA)
+            self._migrate()
+        except Exception:
+            self._conn.close()
+            raise
+
+    def _refuse_newer_schema(self) -> None:
+        """Raise when a newer version of dmp has upgraded this database."""
+        found = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if found > _SCHEMA_VERSION:
+            raise RuntimeError(
+                f"record store at {self.db_path!r} has schema version {found}, "
+                f"but this version of dmp only understands up to "
+                f"{_SCHEMA_VERSION}. Refusing to open it."
+            )
 
     def _migrate(self) -> None:
         """Best-effort schema migrations.
@@ -190,6 +211,17 @@ class SqliteMailboxStore(DNSRecordStore):
                 "CREATE INDEX IF NOT EXISTS idx_records_page "
                 "ON records(stored_ts, name, value_hash)"
             )
+            # Look again before writing the version, with other writers locked
+            # out. A newer process may have upgraded the database meanwhile,
+            # and lowering its version would let older ones in.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refuse_newer_schema()
+                self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     # ---- DNSRecordStore contract ------------------------------------------
 
