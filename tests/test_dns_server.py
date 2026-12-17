@@ -1121,8 +1121,8 @@ class TestDMPDnsServerTCP:
     def test_tcp_answer_past_the_tcp_limit_is_servfail(self):
         """Nothing above 65535 bytes fits in a TCP answer. The second
         query is so long that even the SERVFAIL is above its UDP size."""
-        long_name = ".".join(["y" * 60] * 3 + ["mesh.test"])
-        key_name = dns.name.from_text(".".join(["k" * 60] * 3 + ["mesh.test"]))
+        long_name = ".".join(["y" * 55] * 4 + ["mesh.test"])
+        key_name = dns.name.from_text(".".join(["k" * 55] * 4 + ["mesh.test"]))
         keyring = {key_name: dns.tsig.Key(key_name, b"k" * 32, "hmac-sha256.")}
         store = InMemoryDNSStore()
         for i in range(250):
@@ -1137,11 +1137,16 @@ class TestDMPDnsServerTCP:
             )
             plain = dns.query.tcp(request, "127.0.0.1", port=port, timeout=2.0)
             request = dns.message.make_query(
-                long_name, dns.rdatatype.TXT, use_edns=0, payload=512
+                long_name,
+                dns.rdatatype.TXT,
+                use_edns=0,
+                payload=512,
+                request_payload=65535,
             )
             request.use_tsig(keyring, keyname=key_name)
             signed = dns.query.tcp(request, "127.0.0.1", port=port, timeout=2.0)
 
+        assert len(signed.wire) > 512
         for response in (plain, signed):
             assert response.rcode() == dns.rcode.SERVFAIL
             assert response.answer == []
