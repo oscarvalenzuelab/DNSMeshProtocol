@@ -780,19 +780,19 @@ class Updater:
         for number, name, size in journal["saved"]:
             if (self.backup / str(number) / name).stat().st_size != size:
                 raise UpdateError(f"the copy of {name} is not complete")
-        for number, folder in enumerate(journal["folders"]):
-            names = [name for n, name, _ in journal["saved"] if n == number]
-            live, copy = open_dir(folder), open_dir(self.backup / str(number))
-            try:
+        places = []
+        try:
+            for number, folder in enumerate(journal["folders"]):
+                names = [name for n, name, _ in journal["saved"] if n == number]
+                places.append((open_dir(folder), names))
+                live, copy = places[-1][0], open_dir(self.backup / str(number))
                 try:
                     for name in names:
                         unlink_if_there(f".{name}.restore", live)
                         copy_file(copy, name, live, f".{name}.restore")
-                except OSError:
-                    # On a full disk, the journal needs some of this space.
-                    for name in names:
-                        unlink_if_there(f".{name}.restore", live)
-                    raise
+                finally:
+                    os.close(copy)
+            for live, names in places:
                 # A log that is newer than the copy would be applied to it.
                 for name in names:
                     for end in SIDECARS:
@@ -802,9 +802,15 @@ class Updater:
                         f".{name}.restore", name, src_dir_fd=live, dst_dir_fd=live
                     )
                 os.fsync(live)
-            finally:
+        except OSError:
+            # On a full disk, the journal needs some of this space.
+            for live, names in places:
+                for name in names:
+                    unlink_if_there(f".{name}.restore", live)
+            raise
+        finally:
+            for live, _ in places:
                 os.close(live)
-                os.close(copy)
 
     def check_space(self, folders: list[Path]) -> None:
         size = 0

@@ -943,6 +943,31 @@ class TestDatabases:
             nu.copy_file(folder, "late.db", folder, "copy.db")
         os.close(folder)
 
+    def test_second_folder_that_cannot_be_put_back(self, world, tmp_path, monkeypatch):
+        """Then the first one stays as it is too, because they belong together."""
+        second = tmp_path / "second"
+        second.mkdir()
+        for folder in (world.node.data, second):
+            (folder / "more.db").write_bytes((world.node.data / "dmp.db").read_bytes())
+        updater = world.updater()
+        folders = [str(world.node.data), str(second)]
+        journal = {"folders": folders, "saved": updater.save_data(folders)}
+        world.node.write()
+        real = nu.copy_file
+        left = [3]
+
+        def copy(*args):
+            left[0] -= 1
+            if left[0] == 0:
+                raise OSError(28, "No space left on device")
+            return real(*args)
+
+        monkeypatch.setattr(nu, "copy_file", copy)
+        with pytest.raises(OSError):
+            updater.restore_data(journal)
+        assert world.node.lost() == set()
+        assert not list(tmp_path.rglob("*.restore"))
+
     def test_folder_that_somebody_else_could_swap(self, tmp_path):
         assert nu.only_root_can_move([Path("/var/lib")])
         with pytest.raises(nu.UpdateError, match="must belong to root"):
