@@ -75,43 +75,58 @@ def download(url: str) -> bytes:
 # ---- what is released now --------------------------------------------------
 
 
-def published(commit: str = MAIN) -> dict | None:
-    """The release file at a commit, or None. Its signature has to be good."""
-    if not git("ls-tree", "--name-only", commit, "--", MANIFEST).strip():
+def released(commit: str) -> dict | None:
+    """The release file at a commit, if there is one that can be read.
+
+    Says nothing about who signed it: the key may have been replaced since.
+    """
+    try:
+        found = json.loads(git("show", f"{commit}:{MANIFEST}"))
+        updater.version_key(found["version"]), updater.version_key(found["min_version"])
+        return found if isinstance(found["serial"], int) else None
+    except (subprocess.CalledProcessError, ValueError, KeyError, TypeError):
         return None
-    data = git("show", f"{commit}:{MANIFEST}")
-    updater.check_signature(data, git("show", f"{commit}:{MANIFEST}.sig"), KEYS)
-    updater.parse_manifest(data)
-    return json.loads(data)
+
+
+def is_signed(commit: str) -> bool:
+    """Signed with a key that nodes trust today."""
+    try:
+        data = git("show", f"{commit}:{MANIFEST}")
+        updater.check_signature(data, git("show", f"{commit}:{MANIFEST}.sig"), KEYS)
+        updater.parse_manifest(data)
+        return True
+    except (subprocess.CalledProcessError, updater.UpdateError):
+        return False
 
 
 def check_clean() -> None:
     """This program and the keys have to be the ones on main."""
+    if git("rev-parse", "HEAD") != git("rev-parse", MAIN):
+        raise SystemExit("run this on the newest main: git switch main && git pull")
     files = ["scripts/release/sign_node_release.py", "deploy/auto-update"]
-    changed = git("diff", "--name-only", MAIN, "--", *files).decode().split()
+    changed = git("diff", "--name-only", "HEAD", "--", *files).decode().split()
     if changed:
         raise SystemExit(f"not the same as on main: {', '.join(changed)}")
 
 
-def highest_serial() -> int:
-    """Also counts releases that were signed here and are not merged yet."""
-    serials = [0]
-    for commit in git("log", "--format=%H", MAIN, "--", MANIFEST).decode().split():
-        found = published(commit)
-        serials.append(found["serial"] if found else 0)
+def every_release() -> list[dict]:
+    """Also the ones that were signed and never merged, on any branch."""
+    commits = git("log", "--all", "--reflog", "--format=%H", "--", MANIFEST)
+    found = [released(commit) for commit in commits.decode().split()]
     if (ROOT / MANIFEST).exists():
-        serials.append(json.loads((ROOT / MANIFEST).read_text())["serial"])
-    return max(serials)
+        found.append(json.loads((ROOT / MANIFEST).read_text()))
+    return [release for release in found if release]
 
 
 def release_before(current: dict) -> dict:
     """The newest earlier release of a lower version."""
     commits = git("log", "--format=%H", MAIN, "--", MANIFEST)
     for commit in commits.decode().split():
-        found = published(commit)
-        if found and updater.version_key(found["version"]) < updater.version_key(
+        found = released(commit)
+        lower = found and updater.version_key(found["version"]) < updater.version_key(
             current["version"]
-        ):
+        )
+        if lower and is_signed(commit):
             return found
     raise SystemExit(f"there is no signed release before {current['version']}")
 
@@ -285,10 +300,11 @@ def main(argv: list[str] | None = None) -> None:
     if not args.key.is_file():
         parser.error(f"there is no key at {args.key}")
 
-    git("fetch", "--quiet", "origin", f"+refs/heads/main:{MAIN}")
+    git("fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*")
     check_clean()
-    current = published()
-    serial = highest_serial() + 1
+    current = released(MAIN)
+    earlier = every_release()
+    serial = max([0, *(release["serial"] for release in earlier)]) + 1
     if args.withdraw:
         if not current:
             raise SystemExit("nothing was released yet")
@@ -297,13 +313,19 @@ def main(argv: list[str] | None = None) -> None:
     else:
         if not re.fullmatch(r"\d+\.\d+\.\d+", args.version):
             parser.error("the version has to look like 0.8.1")
-        min_version = args.min_version or (current or {}).get("min_version")
+        # The highest, so a release that was withdrawn still counts.
+        min_version = args.min_version or max(
+            (release["min_version"] for release in earlier),
+            key=updater.version_key,
+            default=None,
+        )
         if not min_version:
             parser.error("the first release needs --min-version")
         release = prepare(args.version, min_version)
         what = f"Release {args.version} to nodes"
     sign(release, serial, args.key)
     print(f"\nSigned {release['version']} as number {serial}.")
+    print(f"Nodes older than {release['min_version']} have to be updated by hand.")
     print("Merge it within six hours, because nodes count from now:")
     print(f"  git switch -c node-release-{serial}")
     print(f"  git add {MANIFEST} {MANIFEST}.sig")

@@ -139,6 +139,46 @@ class TestSigning:
         repo.sign("0.8.3")
         assert repo.manifest()["serial"] == 4
 
+    def test_number_of_a_pull_request_that_was_given_up(self, repo):
+        repo.release("0.8.0", "--min-version", "0.7.5")
+        repo.sign("0.8.1")
+        repo.git("switch", "-q", "-c", "node-release-2")
+        repo.git("add", "-A")
+        repo.git("commit", "-q", "-m", "0.8.1")
+        repo.git("push", "-q", "origin", "HEAD")
+        repo.git("switch", "-q", "main")
+        repo.git("branch", "-q", "-D", "node-release-2")
+        repo.sign("0.8.2")
+        assert repo.manifest()["serial"] == 3
+
+    def test_only_on_the_newest_main(self, repo):
+        repo.git("switch", "-q", "-c", "other")
+        repo.git("commit", "-q", "--allow-empty", "-m", "other")
+        with pytest.raises(SystemExit, match="newest main"):
+            repo.sign("0.8.0", "--min-version", "0.7.5")
+
+    def test_after_a_key_was_replaced(self, repo, tmp_path):
+        repo.release("0.8.0", "--min-version", "0.7.5")
+        repo.key = tmp_path / "spare"
+        repo.make_key(repo.key)
+        repo.trust(repo.key)
+        repo.merge("the other key was stolen")
+        with pytest.raises(UpdateError, match="not signed by a key"):
+            release_check.check("origin/main")
+        repo.release("0.8.1")
+        assert repo.manifest()["serial"] == 2
+        assert "unchanged" in release_check.check("origin/main")
+        # 0.8.0 was signed with the stolen key, so it does not come back.
+        with pytest.raises(SystemExit, match="no signed release before"):
+            repo.sign("--withdraw")
+
+    def test_min_version_of_a_withdrawn_release_still_counts(self, repo):
+        repo.release("0.8.0", "--min-version", "0.7.5")
+        repo.release("0.9.0", "--min-version", "0.8.0")
+        repo.release("--withdraw")
+        repo.sign("0.9.1")
+        assert repo.manifest()["min_version"] == "0.8.0"
+
     def test_keys_that_are_not_on_main(self, repo, tmp_path):
         repo.key = tmp_path / "other"
         repo.make_key(repo.key)
