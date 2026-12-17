@@ -108,13 +108,13 @@ class SqliteMailboxStore(DNSRecordStore):
         )
         try:
             self._refuse_newer_schema()
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.execute("PRAGMA synchronous=NORMAL")
+            self._conn.executescript(_SCHEMA)
+            self._migrate()
         except Exception:
             self._conn.close()
             raise
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute("PRAGMA synchronous=NORMAL")
-        self._conn.executescript(_SCHEMA)
-        self._migrate()
 
     def _refuse_newer_schema(self) -> None:
         """Raise when a newer version of dmp has upgraded this database."""
@@ -211,7 +211,17 @@ class SqliteMailboxStore(DNSRecordStore):
                 "CREATE INDEX IF NOT EXISTS idx_records_page "
                 "ON records(stored_ts, name, value_hash)"
             )
-            self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+            # Look again before writing the version, with other writers locked
+            # out. A newer process may have upgraded the database meanwhile,
+            # and lowering its version would let older ones in.
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                self._refuse_newer_schema()
+                self._conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     # ---- DNSRecordStore contract ------------------------------------------
 

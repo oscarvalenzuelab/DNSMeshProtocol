@@ -266,3 +266,20 @@ class TestSchemaVersion:
             assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
             tables = conn.execute("SELECT name FROM sqlite_master").fetchall()
             assert tables == [("something_new",)]
+
+    def test_version_is_never_lowered(self, tmp_path, monkeypatch):
+        """A newer process upgrades the database while an older one opens it."""
+        db = str(tmp_path / "a.db")
+        migrate = SqliteMailboxStore._migrate
+
+        def upgraded_meanwhile(store):
+            with sqlite3.connect(db) as conn:
+                conn.execute("PRAGMA user_version = 2")
+            conn.close()
+            migrate(store)
+
+        monkeypatch.setattr(SqliteMailboxStore, "_migrate", upgraded_meanwhile)
+        with pytest.raises(RuntimeError, match="schema version 2"):
+            SqliteMailboxStore(db)
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
