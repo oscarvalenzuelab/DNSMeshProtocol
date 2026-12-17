@@ -8,10 +8,11 @@ import hashlib
 import importlib.machinery
 import importlib.util
 import json
+import os
+import random
 import shutil
 import sqlite3
 import subprocess
-import random
 import sys
 from pathlib import Path
 
@@ -523,6 +524,29 @@ class TestGoingBack:
         assert world.node.running == "0.8.0"
         assert world.node.lost() == set()
 
+    def test_failing_start_command_does_not_put_the_database_back(self, world):
+        world.node.faults["0.8.1"] = "stops answering"
+        real = world.node.start
+
+        def start():
+            if world.node.target == "0.8.0":
+                raise nu.UpdateError("docker: timed out")
+            real()
+
+        world.node.start = start
+        with pytest.raises(nu.NodeDown, match="timed out"):
+            world.run()
+        world.node.start = real
+        assert world.node.lost() == set()
+
+        # A person repairs it, and later it has another problem. That must
+        # not bring back databases from before the repair either.
+        world.node.start()
+        world.node.faults["0.8.0"] = "never answers"
+        with pytest.raises(nu.NodeDown):
+            world.run()
+        assert world.node.lost() == set()
+
     def test_version_that_never_ran_has_not_failed(self, world, monkeypatch, capsys):
         with monkeypatch.context() as patch:
             patch.setattr(
@@ -705,6 +729,67 @@ class TestPowerCut:
             self.settle(world, fault)
         assert second_cuts > 200
 
+    def test_cut_between_two_databases(self, world, monkeypatch):
+        """Boot finishes the work, so the node never sees one old and one new."""
+        (world.node.data / "tokens.db").write_bytes(
+            (world.node.data / "dmp.db").read_bytes()
+        )
+        world.node.faults["0.8.1"] = BREAKS_DATABASE
+        real = nu.os.replace
+        done = []
+
+        def replace(source, target, **kwargs):
+            if str(source).endswith(".restore"):
+                if done:
+                    raise PowerCut
+                done.append(target)
+            real(source, target, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nu.os, "replace", replace)
+            with pytest.raises(PowerCut):
+                world.run()
+        assert done
+        tokens = world.node.data / "tokens.db"
+        tokens.write_bytes(b"half")
+        world.updater().finish_restore()
+        assert tokens.read_bytes() != b"half"
+        world.node.start()
+        assert world.node.running == "0.8.0"
+
+    def test_cut_while_going_back_does_not_try_again(self, world):
+        world.node.faults["0.8.1"] = "stops answering"
+        real = world.node.switch
+
+        def switch(target):
+            real(target)
+            if target == "0.8.0":
+                raise PowerCut
+
+        world.node.switch = switch
+        with pytest.raises(PowerCut):
+            world.run()
+        world.node.switch = real
+        world.node.start()
+        world.run()
+        assert world.state()["failed"] == ["0.8.1"]
+        assert world.node.tries == 1
+
+    def test_cut_after_success_is_still_a_success(self, world, monkeypatch):
+        """A problem the node gets later is not the fault of the update."""
+
+        def cut(*args):
+            raise PowerCut
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nu.Updater, "finish", cut)
+            with pytest.raises(PowerCut):
+                world.run()
+        world.node.faults["0.8.1"] = "never answers"
+        world.run()
+        assert world.node.running == "0.8.1"
+        assert "updated from 0.8.0 to 0.8.1" in world.state()["last"]["result"]
+
     def test_version_that_takes_the_machine_down_every_time(self, world):
         node = world.node
         real = world.clock.sleep
@@ -817,6 +902,15 @@ class TestDatabases:
             updater.restore_data(journal)
         with pytest.raises(OSError):
             updater.save_data(journal["folders"])
+
+    def test_link_that_appears_at_the_last_moment(self, world, tmp_path):
+        """After the list of databases was made, but before the copy."""
+        (tmp_path / "secret").write_text("belongs to root")
+        (world.node.data / "late.db").symlink_to(tmp_path / "secret")
+        folder = nu.open_dir(world.node.data)
+        with pytest.raises(OSError):
+            nu.copy_file(folder, "late.db", folder, "copy.db")
+        os.close(folder)
 
     def test_incomplete_copy_changes_nothing(self, world):
         updater, journal = self.saved(world)
