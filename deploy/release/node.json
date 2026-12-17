@@ -1,0 +1,15 @@
+{
+  "serial": 1,
+  "version": "0.8.0",
+  "min_version": "0.7.5",
+  "issued": "2026-12-17T23:08:16Z",
+  "wheel": {
+    "url": "https://files.pythonhosted.org/packages/59/50/2d2c2fb64cc5094fbce1da9a73d0c25a10e25ffd12119d44df3ad5c81727/dnsmesh-0.8.0-py3-none-any.whl",
+    "sha256": "a63d0c41f2012074ee6a7302e8b5f150798b4f53bc2ca806edb51aee5124c5c1"
+  },
+  "lock": {
+    "url": "https://raw.githubusercontent.com/oscarvalenzuelab/DNSMeshProtocol/ee77cd5ca9df9eb7b6790da92ca308976ac28586/requirements-node.lock",
+    "sha256": "a1657ad8574b039c6c2fa9038b7995636314800dd78bfbd651f672a41e8907f9"
+  },
+  "image": "ovalenzuela/dnsmesh-node@sha256:e6e8c7f8699641a8af3141b49c12f411d0c55ce92ab58f063a45658150fba5d1"
+}
