@@ -81,7 +81,10 @@ The packages in the lock have their own hashes.
 - `requirements-node.lock` is new. The present lock does not install on Ubuntu
   22.04: it is made for a newer Python than 3.10, and `dnspython` 2.9 needs
   3.11. The new one is made with `uv pip compile --universal` for 3.10 and up,
-  and CI installs it on every Python version we support.
+  and CI installs it on the Python versions of Ubuntu 22.04 and 24.04. On 3.10
+  it has to use `dnspython` 2.8.0, which has known holes that are only fixed in
+  versions for 3.11 and up. Nodes on 22.04 have that problem today too. The
+  setup script says so and suggests moving to 24.04.
 
 Nodes keep the public keys they trust in a file only root can write. There are
 two keys: one for daily use, and a spare that is kept offline in case the first

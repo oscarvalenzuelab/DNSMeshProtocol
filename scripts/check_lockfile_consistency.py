@@ -39,6 +39,9 @@ ROOT = Path(__file__).resolve().parent.parent
 PAIRS = [
     ("requirements.txt", "requirements.lock"),
     ("requirements-dev.txt", "requirements-dev.lock"),
+    # What nodes that update themselves install. One file for every Python
+    # version we support, so a package can be pinned more than once in it.
+    ("requirements.txt", "requirements-node.lock"),
 ]
 
 # A pinned line in a hashed lockfile: `name==version \` before the hashes.
@@ -71,15 +74,15 @@ def declared(path: Path, seen: set[Path] | None = None) -> dict[str, Requirement
     return out
 
 
-def pinned(path: Path) -> dict[str, str]:
+def pinned(path: Path) -> dict[str, list[str]]:
     """The versions a hashed lockfile pins, by canonical name."""
-    out: dict[str, str] = {}
+    out: dict[str, list[str]] = {}
     for raw in path.read_text().splitlines():
         if raw[:1].isspace():
             continue
         match = PIN.match(raw.strip())
         if match:
-            out[canonicalize_name(match.group(1))] = match.group(2)
+            out.setdefault(canonicalize_name(match.group(1)), []).append(match.group(2))
     return out
 
 
@@ -102,9 +105,11 @@ def main() -> int:
                 continue
             # prereleases=True so a pinned release candidate is judged against
             # the specifier rather than silently dropped from consideration.
-            if not req.specifier.contains(Version(pins[name]), prereleases=True):
+            for pin in pins[name]:
+                if req.specifier.contains(Version(pin), prereleases=True):
+                    continue
                 drifted.append(
-                    f"  {lock_name}: {req.name} pinned at {pins[name]}, "
+                    f"  {lock_name}: {req.name} pinned at {pin}, "
                     f"but {source_name} declares {req.name}{req.specifier}"
                 )
 
@@ -120,6 +125,8 @@ def main() -> int:
         "  pip-compile --generate-hashes --output-file=requirements.lock requirements.txt\n"
         "  pip-compile --allow-unsafe --generate-hashes "
         "--output-file=requirements-dev.lock requirements-dev.txt\n"
+        "  uv pip compile --universal --python-version 3.10 --generate-hashes "
+        "requirements.txt -o requirements-node.lock\n"
     )
     return 1
 

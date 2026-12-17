@@ -1,6 +1,7 @@
 """Tests for the sqlite-backed persistent DNS record store."""
 
 import os
+import sqlite3
 import time
 
 import pytest
@@ -229,3 +230,39 @@ class TestClientOverSqlite:
             assert inbox[0].plaintext == b"picked up after restart"
         finally:
             store2.close()
+
+
+class TestSchemaVersion:
+    def test_fresh_database_is_stamped(self, tmp_path):
+        db = str(tmp_path / "a.db")
+        SqliteMailboxStore(db).close()
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 1
+
+    def test_unstamped_database_opens_and_keeps_its_records(self, tmp_path):
+        """Every node in use today has a database with version 0."""
+        db = str(tmp_path / "a.db")
+        s = SqliteMailboxStore(db)
+        s.publish_txt_record("a.example.com", "v", ttl=600)
+        s._conn.execute("PRAGMA user_version = 0")
+        s.close()
+
+        s = SqliteMailboxStore(db)
+        assert s.query_txt_record("a.example.com") == ["v"]
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 1
+        s.close()
+
+    def test_newer_database_is_refused_and_left_alone(self, tmp_path):
+        db = str(tmp_path / "a.db")
+        with sqlite3.connect(db) as conn:
+            conn.execute("CREATE TABLE something_new (x)")
+            conn.execute("PRAGMA user_version = 2")
+        conn.close()
+
+        with pytest.raises(RuntimeError, match="schema version 2"):
+            SqliteMailboxStore(db)
+
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+            tables = conn.execute("SELECT name FROM sqlite_master").fetchall()
+            assert tables == [("something_new",)]
