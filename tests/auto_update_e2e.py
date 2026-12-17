@@ -34,6 +34,15 @@ PORT = 8999
 DNS_PORT = 5300
 REGISTRY = "localhost:5000/dnsmesh-node"
 
+UPGRADES_DATABASE = (
+    "import os, sqlite3\n"
+    "c = sqlite3.connect(os.environ['DMP_DB_PATH'])\n"
+    "c.execute('DROP TABLE IF EXISTS marker')\n"
+    "c.execute('PRAGMA user_version = 99')\n"
+    "c.commit()\n"
+    "raise SystemExit('upgraded the database and died')\n"
+)
+
 # What is put at the top of dmp/server/__main__.py to spoil a release.
 FAULTS = {
     "0.9.0": "",
@@ -45,15 +54,9 @@ FAULTS = {
         "import re, threading\n"
         "threading.Timer(15, re.match, ('(a+)+$', 'a' * 99 + 'b')).start()\n"
     ),
-    "0.9.4": (
-        "import os, sqlite3\n"
-        "c = sqlite3.connect(os.environ['DMP_DB_PATH'])\n"
-        "c.execute('DROP TABLE IF EXISTS marker')\n"
-        "c.execute('PRAGMA user_version = 99')\n"
-        "c.commit()\n"
-        "raise SystemExit('upgraded the database and died')\n"
-    ),
+    "0.9.4": UPGRADES_DATABASE,
     "0.9.5": "",
+    "0.9.6": UPGRADES_DATABASE,
 }
 
 
@@ -255,6 +258,21 @@ def update(node, *flags, ok=(0,)):
     return sh(PROGRAM, "--config", node.conf, *flags, ok=ok)
 
 
+def kill_in_phase(node, phase, seconds):
+    """Kill the updater when it has been in a phase for some seconds."""
+    updater = subprocess.Popen([PROGRAM, "--config", node.conf])
+    journal = STATE / "in-progress.json"
+    for _ in range(1200):
+        if journal.exists() and json.loads(journal.read_text())["phase"] == phase:
+            break
+        time.sleep(0.1)
+    else:
+        raise SystemExit(f"the update never got to {phase!r}")
+    time.sleep(seconds)
+    updater.kill()
+    updater.wait()
+
+
 def marker(node):
     conn = sqlite3.connect(f"file:{node.data}/dmp.db?mode=ro", uri=True)
     try:
@@ -312,8 +330,17 @@ def scenarios(node, releases):
     sh("bash", setup / "setup.sh", env=env)  # Safe to run again.
     expect("settings", "DELAY_HOURS=0" in node.conf.read_text(), True)
     sh("systemctl", "is-active", "dnsmesh-node-update.timer")
-    sh("systemctl", "is-enabled", "dnsmesh-node-update-recover.service")
-    sh("systemd-analyze", "verify", "dnsmesh-node-update.timer")
+    expect("turned on", "ENABLED=1" in node.conf.read_text(), True)
+    for name in ("restore", "recover"):
+        unit = f"dnsmesh-node-update-{name}.service"
+        sh("systemctl", "is-enabled", unit)
+        sh("systemctl", "start", unit)  # Nothing to do, so it must not fail.
+    sh(
+        "systemd-analyze",
+        "verify",
+        "dnsmesh-node-update.timer",
+        "dnsmesh-node-update-restore.service",
+    )
 
     # The first update takes its real time. The others use a shorter watch.
     releases.publish("0.9.1")
@@ -339,31 +366,30 @@ def scenarios(node, releases):
         out = update(node, ok=(1,))
         expect(what, node.version(), "0.9.1")
         expect(f"{what}: data", marker(node), "precious")
-        expect(f"{what}: noted", f"{version} does not work here" in out, True)
-        restored = "putting back the database" in out
+        expect(f"{what}: noted", f"{version} is not installed" in out, True)
+        restored = "putting back the databases" in out
         expect(f"{what}: database put back", restored, version == "0.9.4")
         expect(f"{what}: not tried again", "Waiting" in update(node), True)
 
-    # Kill the updater while the new version is being watched.
+    # Kill the updater while the new version is being watched. The node is
+    # fine, so the next run has to notice that and leave it running.
     releases.publish("0.9.5")
-    killed = subprocess.Popen([PROGRAM, "--config", node.conf])
-    journal = STATE / "in-progress.json"
-    for _ in range(600):
-        if journal.exists() and json.loads(journal.read_text())["saved"]:
-            break
-        time.sleep(0.2)
-    else:
-        raise SystemExit("the update did not start")
-    time.sleep(1)
-    killed.kill()
-    killed.wait()
+    kill_in_phase(node, "trying", 10)
+    expect("killed updater leaves the new one running", node.version(), "0.9.5")
     out = update(node)
-    expect("killed updater goes back first", "going back to 0.9.1" in out, True)
-    expect("and then updates", node.version(), "0.9.5")
+    expect("killed updater: next run", "updated from 0.9.1 to 0.9.5" in out, True)
     expect("killed updater: data", marker(node), "precious")
 
+    # Kill it while it goes back. Once for a node with its old databases.
+    releases.publish("0.9.6")
+    kill_in_phase(node, "back", 0)
+    out = update(node)
+    expect("killed while going back", node.version(), "0.9.5")
+    expect("killed while going back: data", marker(node), "precious")
+    expect("killed while going back: noted", "0.9.6 did not work" in out, True)
+
     sh("bash", setup / "setup.sh", "--remove")
-    expect("removed", PROGRAM.exists() or STATE.exists(), False)
+    expect("removed", PROGRAM.exists() or node.conf.exists(), False)
     expect("still runs after removal", node.version(), "0.9.5")
     if isinstance(node, DockerNode):
         node.compose("up", "-d", "--pull", "never", "dnsmesh-node")

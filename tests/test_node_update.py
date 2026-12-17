@@ -11,6 +11,8 @@ import json
 import shutil
 import sqlite3
 import subprocess
+import random
+import sys
 from pathlib import Path
 
 import pytest
@@ -70,21 +72,24 @@ class FakeNode:
         self.starts = 0
         self.faults = {}
         self.codes = {}  # version -> {"udp": rcode, "tcp": rcode}
-        self.cut_after = None
         self.calls = []
-        self.cleaned = None
-        with sqlite3.connect(self.data / "dmp.db") as conn:
+        self.removed = []
+        self.tries = 0  # how often 0.8.1 was switched on
+        self.accepted = []  # what clients were told is stored
+        with self.connect() as conn:
             conn.execute("CREATE TABLE records (value)")
             conn.execute("INSERT INTO records VALUES ('from before')")
         conn.close()
         self.start()
         self.calls.clear()
 
+    def connect(self):
+        conn = sqlite3.connect(self.data / "dmp.db")
+        conn.execute("PRAGMA synchronous = OFF")  # Faster, and only a test.
+        return conn
+
     def _call(self, name):
         self.calls.append(name)
-        if len(self.calls) == self.cut_after:
-            self.running = None
-            raise PowerCut
 
     def version_of(self, target):
         return target
@@ -102,13 +107,14 @@ class FakeNode:
 
     def switch(self, target):
         self.target = target
+        self.tries += target == "0.8.1"
         self._call("switch")
 
     def start(self):
         self.starts += 1
         self.running = self.target
         self.born = self.clock.monotonic()
-        conn = sqlite3.connect(self.data / "dmp.db")
+        conn = self.connect()
         if self.fault() == BREAKS_DATABASE:
             conn.execute("PRAGMA user_version = 2")
             conn.execute("DELETE FROM records")
@@ -116,7 +122,20 @@ class FakeNode:
         elif conn.execute("PRAGMA user_version").fetchone()[0] > 1:
             self.running = None  # Refuses a newer database.
         conn.close()
+        self.write()
         self._call("start")
+
+    def write(self):
+        """A client stores something, when the node is there to take it."""
+        if self.answers_http():
+            value = f"{self.target} {len(self.accepted)}"
+            with self.connect() as conn:
+                conn.execute("INSERT INTO records VALUES (?)", (value,))
+            conn.close()
+            self.accepted.append(value)
+
+    def lost(self):
+        return {"from before", *self.accepted} - set(self.values())
 
     def fault(self):
         return self.faults.get(self.target)
@@ -148,11 +167,11 @@ class FakeNode:
     def data_dirs(self):
         return [self.data]
 
-    def clean(self, keep):
-        self.cleaned = keep
+    def remove(self, target):
+        self.removed.append(target)
 
     def values(self):
-        conn = sqlite3.connect(self.data / "dmp.db")
+        conn = self.connect()
         rows = [row[0] for row in conn.execute("SELECT value FROM records")]
         conn.close()
         return rows
@@ -194,10 +213,23 @@ class World:
         self.node = FakeNode(tmp_path, self.clock)
         monkeypatch.setattr(nu, "time", self.clock)
         monkeypatch.setattr(nu, "MIN_FREE_BYTES", 0)
+        # Only slow here: nothing in these tests really loses power.
+        monkeypatch.setattr(nu.os, "sync", lambda: None)
+        monkeypatch.setattr(nu.os, "fsync", lambda fd: None)
         monkeypatch.setattr(nu, "http_ok", lambda *a: self.node.answers_http())
         monkeypatch.setattr(nu, "ask_udp", lambda *a: self.node.code("udp"))
         monkeypatch.setattr(nu, "ask_tcp", lambda *a: self.node.code("tcp"))
         self.publish()
+        real_check = nu.check_signature
+        seen = set()
+
+        def check_once(*args):
+            """The same files do not need a new process every time."""
+            if args not in seen:
+                real_check(*args)
+                seen.add(args)
+
+        monkeypatch.setattr(nu, "check_signature", check_once)
 
     def publish(self, key="daily", hours_ago=48, namespace=nu.NAMESPACE, **fields):
         when = datetime.datetime.fromtimestamp(
@@ -224,10 +256,13 @@ class World:
             capture_output=True,
         )
 
-    def run(self, now=False, check=False):
+    def updater(self):
         updater = nu.Updater(self.settings, self.trusted, self.state_dir)
         updater.node = self.node
-        return updater.main(now, check)
+        return updater
+
+    def run(self, now=False, retry=False):
+        return self.updater().main(now, retry)
 
     def state(self):
         return json.loads((self.state_dir / "state.json").read_text())
@@ -249,13 +284,19 @@ class TestUpdate:
     def test_installs_a_new_release(self, world):
         assert world.run() == 0
         assert world.node.running == "0.8.1"
-        assert world.node.values() == ["from before"]
+        assert world.node.lost() == set()
         assert world.node.calls == ["prepare", "stop", "switch", "start"]
         assert world.node.age() >= nu.WATCH_SECONDS
-        assert world.node.cleaned == {"0.8.0", "0.8.1"}
+        assert world.node.removed == []
         assert world.state()["last"]["result"] == "updated from 0.8.0 to 0.8.1"
         assert not world.in_progress()
-        assert not (world.state_dir / "backup").exists()
+
+    def test_keeps_one_old_version_and_only_removes_its_own(self, world):
+        for serial, version in ((5, "0.8.1"), (6, "0.8.2"), (7, "0.8.3")):
+            world.publish(serial=serial, version=version)
+            assert world.run() == 0
+        # 0.8.0 was there before, so somebody else has to remove it.
+        assert world.node.removed == ["0.8.1"]
 
     def test_spare_key_works_too(self, world):
         world.publish(key="spare")
@@ -354,7 +395,7 @@ class TestReasonsToWait:
         assert "already seen 6" in capsys.readouterr().out
 
     def test_check_changes_nothing(self, world, capsys):
-        assert world.run(check=True) == 0
+        assert world.updater().check() == 0
         world.assert_untouched()
         assert list(world.state_dir.iterdir()) == []
         assert "0.8.1 would be installed now" in capsys.readouterr().out
@@ -388,7 +429,7 @@ class TestGoingBack:
         world.node.faults["0.8.1"] = fault
         assert world.run() == 1
         assert world.node.running == "0.8.0"
-        assert world.node.values() == ["from before"]
+        assert world.node.lost() == set()
         assert world.node.calls.count("start") == 2
         assert problem in world.state()["last"]["result"]
         assert world.state()["failed"] == ["0.8.1"]
@@ -398,7 +439,7 @@ class TestGoingBack:
         world.node.faults["0.8.1"] = BREAKS_DATABASE
         assert world.run() == 1
         assert world.node.running == "0.8.0"
-        assert world.node.values() == ["from before"]
+        assert world.node.lost() == set()
         assert world.node.calls.count("start") == 3
 
     def test_failed_version_is_not_tried_again_but_a_newer_one_is(self, world, capsys):
@@ -412,62 +453,116 @@ class TestGoingBack:
         assert world.run() == 0
         assert world.node.running == "0.8.2"
 
-    def test_now_tries_a_failed_version_again(self, world):
+    def test_only_retry_tries_a_failed_version_again(self, world):
+        """upgrade.sh uses --now, and some people run that from cron."""
         world.node.faults["0.8.1"] = "does not start"
         world.run()
         world.node.faults.clear()
         assert world.run(now=True) == 0
+        assert world.node.running == "0.8.0"
+        assert world.run(retry=True) == 0
         assert world.node.running == "0.8.1"
 
-    def test_says_so_when_nothing_works_and_keeps_trying(self, world):
-        real_stop = world.node.stop
+    def nothing_works(self, world):
+        """End in NodeDown, because 0.8.0 does not start again either."""
+        world.node.faults["0.8.1"] = BREAKS_DATABASE
+        real = world.node.switch
 
-        def stop():
-            world.node.faults = {v: "does not start" for v in ("0.8.0", "0.8.1")}
-            real_stop()
+        def switch(target):
+            world.node.faults["0.8.0"] = "does not start"
+            real(target)
 
-        world.node.stop = stop
+        world.node.switch = switch
         with pytest.raises(nu.NodeDown, match="needs a person"):
             world.run()
+        world.node.switch = real
         assert world.in_progress()
+        assert "needs a person" in world.state()["last"]["result"]
 
-        world.node.stop = real_stop
-        world.node.faults = {"0.8.1": "does not start"}
-        world.run()
-        assert world.node.running == "0.8.0"
-        assert world.node.values() == ["from before"]
-        assert not world.in_progress()
-
-    def test_leaves_a_node_alone_that_a_person_repaired(self, world):
-        """Going back again would undo the repair and lose newer data."""
-        world.node.faults["0.8.1"] = BREAKS_DATABASE
-        real_start = world.node.start
-
-        def start():
-            if world.node.target == "0.8.0":
-                world.node.faults["0.8.0"] = "does not start"
-            real_start()
-
-        world.node.start = start
+    def test_keeps_trying_to_start_a_node_that_is_down(self, world):
+        self.nothing_works(world)
         with pytest.raises(nu.NodeDown):
             world.run()
-
-        world.node.start = real_start
         world.node.faults.pop("0.8.0")
-        real_start()
-        conn = sqlite3.connect(world.node.data / "dmp.db")
-        conn.execute("INSERT INTO records VALUES ('after the repair')")
-        conn.commit()
-        conn.close()
-        world.node.calls.clear()
         assert world.run() == 0
-        assert world.node.calls == []
-        assert "after the repair" in world.node.values()
+        assert world.node.running == "0.8.0"
+        assert world.node.lost() == set()
         assert world.state()["failed"] == ["0.8.1"]
         assert not world.in_progress()
 
+    @pytest.mark.parametrize("healthy", [True, False])
+    def test_data_is_left_alone_after_a_person_was_asked(self, world, healthy):
+        self.nothing_works(world)
+        world.node.faults.pop("0.8.0")
+        world.node.start()
+        world.node.write()
+        if not healthy:
+            world.node.faults["0.8.0"] = "never answers"
+            with pytest.raises(nu.NodeDown):
+                world.run()
+            world.node.faults.pop("0.8.0")
+        world.run()
+        assert world.node.running == "0.8.0"
+        assert world.node.lost() == set()
+
+    def test_failing_command_does_not_put_the_database_back(self, world):
+        """It says nothing about the database, which has newer data in it."""
+        world.node.faults["0.8.1"] = "stops answering"
+        real = world.node.stop
+
+        def stop():
+            if world.node.target == "0.8.1":
+                raise nu.UpdateError("systemctl: timed out")
+            real()
+
+        world.node.stop = stop
+        with pytest.raises(nu.NodeDown):
+            world.run()
+        world.node.stop = real
+        world.run()
+        assert world.node.running == "0.8.0"
+        assert world.node.lost() == set()
+
+    def test_version_that_never_ran_has_not_failed(self, world, monkeypatch, capsys):
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                nu, "copy_file", lambda *a: (_ for _ in ()).throw(OSError(28))
+            )
+            for _ in range(2):
+                assert world.run() == 1
+                assert world.node.running == "0.8.0"
+                assert world.node.lost() == set()
+            assert world.state()["failed"] == []
+            assert world.run() == 0
+        assert "could not be installed 2 times" in capsys.readouterr().out
+
+    def test_full_disk_while_the_database_is_put_back(self, world, monkeypatch):
+        world.node.faults["0.8.1"] = BREAKS_DATABASE
+        real = nu.copy_file
+
+        def copy(source, name, target, new_name):
+            if new_name.endswith(".restore"):
+                raise OSError(28, "No space left on device")
+            return real(source, name, target, new_name)
+
+        monkeypatch.setattr(nu, "copy_file", copy)
+        with pytest.raises(nu.NodeDown, match="No space left"):
+            world.run()
+        assert (world.state_dir / "backup/0/dmp.db").exists()
+
+    def test_one_slow_answer_is_not_a_failure(self, world, monkeypatch):
+        slow = iter([False] * 2 + [True] * 1000)
+        monkeypatch.setattr(
+            nu,
+            "http_ok",
+            lambda *a: world.node.answers_http()
+            and (world.node.target == "0.8.0" or world.node.age() < 30 or next(slow)),
+        )
+        assert world.run() == 0
+        assert world.node.running == "0.8.1"
+
     @pytest.mark.parametrize("lost", ["udp", "tcp"])
-    @pytest.mark.parametrize("code", [None, nu.SERVFAIL, 5])
+    @pytest.mark.parametrize("code", [None, nu.SERVFAIL, 3, 5])
     def test_losing_one_transport_is_a_failure(self, world, lost, code):
         world.node.codes["0.8.1"] = {"udp": 0, "tcp": 0, lost: code}
         assert world.run() == 1
@@ -485,81 +580,148 @@ class TestGoingBack:
         assert world.node.running == "0.8.1"
 
 
+class CutAt:
+    """Raise PowerCut at the n-th line the updater runs."""
+
+    # These only look at the node, and run the same few lines very often.
+    QUIET = {"watch", "probe", "good", "process", "log"}
+
+    def __init__(self, line):
+        self.left = line
+
+    def __enter__(self):
+        sys.settrace(self.call)
+        return self
+
+    def __exit__(self, *_):
+        sys.settrace(None)
+
+    def call(self, frame, event, arg):
+        code = frame.f_code
+        if code.co_filename == str(PROGRAM) and code.co_name not in self.QUIET:
+            return self.line
+        return None
+
+    def line(self, frame, event, arg):
+        if event == "line":
+            self.left -= 1
+            if self.left == 0:
+                sys.settrace(None)
+                raise PowerCut
+        return self.line
+
+
 class TestPowerCut:
-    """Cut the power at every step. The next run ends with a working node."""
+    """Stop the updater at every line. Later runs always repair the node."""
 
-    @pytest.mark.parametrize(
-        "fault, step",
-        [(None, step) for step in range(1, 5)]
-        + [(BREAKS_DATABASE, step) for step in range(1, 11)],
-    )
-    def test_next_run_repairs_it(self, world, fault, step):
-        node = world.node
-        if fault:
-            node.faults["0.8.1"] = fault
-        node.cut_after = step
-        with pytest.raises(PowerCut):
-            world.run()
-        node.cut_after = None
-        node.start()  # Booting starts whatever is switched on.
-        world.run()
-        assert node.running == ("0.8.0" if fault else "0.8.1")
-        assert node.process() is not None
-        assert node.values() == ["from before"]
-        assert not world.in_progress()
+    FAULTS = [None, "stops answering", BREAKS_DATABASE]
 
-    @pytest.mark.parametrize("step", [2, 3, 4])
-    def test_updater_is_killed_but_the_machine_keeps_running(self, world, step):
-        """Nothing starts the node again here, so the next run has to."""
-        world.node.cut_after = step
-        with pytest.raises(PowerCut):
-            world.run()
-        world.node.cut_after = None
-        # There is nothing new any more, so this is only about the repair.
-        world.publish(serial=6, version="0.8.0")
-        world.run()
-        assert world.node.running == "0.8.0"
-        assert world.node.process() is not None
+    @pytest.fixture
+    def scene(self, tmp_path, keys, monkeypatch):
+        """Makes a new world for every cut, signed only once."""
+        first = World(tmp_path, keys, monkeypatch)
+        counter = iter(range(10**6))
 
-    def test_cut_while_the_database_is_put_back(self, world, monkeypatch):
-        """An old version would happily start on a half restored database."""
-        world.node.faults["0.8.1"] = BREAKS_DATABASE
+        def make(fault):
+            shutil.rmtree(first.state_dir)
+            first.state_dir.mkdir()
+            root = tmp_path / f"node{next(counter)}"
+            root.mkdir()
+            first.node = FakeNode(root, first.clock)
+            if fault:
+                first.node.faults["0.8.1"] = fault
+            return first
 
-        def restore_half(updater, folders):
-            conn = sqlite3.connect(world.node.data / "dmp.db")
-            conn.execute("PRAGMA user_version = 0")
-            conn.commit()
-            conn.close()
-            raise PowerCut
+        return make
 
-        with monkeypatch.context() as patch:
-            patch.setattr(nu.Updater, "restore_data", restore_half)
-            with pytest.raises(PowerCut):
-                world.run()
+    def cut(self, world, line, reboot, action):
+        """Returns whether the cut happened."""
+        try:
+            with CutAt(line):
+                action()
+        except PowerCut:
+            if reboot:
+                world.node.running = None
+            return True
+        except nu.NodeDown as exc:
+            pytest.fail(f"line {line}: {exc}")
+        return False
+
+    def boot(self, world, line=0):
+        """What systemd does. Returns whether it was cut off again."""
+        if self.cut(world, line, True, world.updater().finish_restore):
+            return True
         world.node.start()
-        assert world.node.values() == []
-        world.run()
-        assert world.node.running == "0.8.0"
-        assert world.node.values() == ["from before"]
+        return False
 
-    def test_every_step_is_covered(self, world):
-        """The test above has to grow when an update gets more steps."""
-        world.node.faults["0.8.1"] = BREAKS_DATABASE
-        world.run()
-        assert len(world.node.calls) == 10
-
-    def test_gives_up_after_two(self, world):
-        """A version that takes the whole machine down every time."""
+    def settle(self, world, fault):
+        for _ in range(4):
+            world.node.write()
+            world.run()
         node = world.node
-        for cuts_so_far in range(2):
-            node.calls.clear()
-            # From the second time on, the run first goes back: 3 more steps.
-            node.cut_after = 4 + 3 * cuts_so_far
+        assert not world.in_progress()
+        assert node.process() is not None
+        assert node.lost() == set()
+        assert node.tries <= 2
+        if fault:
+            assert node.running == "0.8.0"
+            # After two cuts it gives up, also when it never saw the fault.
+            state = world.state()
+            assert state["failed"] or state["attempts"]["0.8.1"] == 2
+
+    @pytest.mark.parametrize("reboot", [True, False])
+    @pytest.mark.parametrize("fault", FAULTS)
+    def test_one_cut(self, scene, fault, reboot):
+        line = 0
+        while True:
+            line += 1
+            world = scene(fault)
+            if not self.cut(world, line, reboot, world.run):
+                break
+            if reboot:
+                self.boot(world)
+            self.settle(world, fault)
+            if not fault:
+                assert world.node.running == "0.8.1"
+        assert line > 150, "this did not see the whole update"
+
+    @pytest.mark.parametrize("fault", FAULTS)
+    def test_two_cuts(self, scene, fault):
+        """Too many pairs to try them all, so take some, always the same."""
+        dice = random.Random(221)
+        second_cuts = 0
+        for _ in range(500):
+            world = scene(fault)
+            reboot = dice.random() < 0.7
+            if self.cut(world, dice.randrange(1, 400), reboot, world.run) and reboot:
+                while self.boot(world, dice.randrange(1, 80)):
+                    second_cuts += 1
+            world.node.write()
+            reboot = dice.random() < 0.7
+            if self.cut(world, dice.randrange(1, 250), reboot, world.run):
+                second_cuts += 1
+                if reboot:
+                    self.boot(world)
+            self.settle(world, fault)
+        assert second_cuts > 200
+
+    def test_version_that_takes_the_machine_down_every_time(self, world):
+        node = world.node
+        real = world.clock.sleep
+
+        def sleep(seconds):
+            real(seconds)
+            if node.running == "0.8.1" and node.age() > 60:
+                raise PowerCut
+
+        world.clock.sleep = sleep
+        for _ in range(2):
             with pytest.raises(PowerCut):
                 world.run()
-        node.cut_after = None
-        assert world.run() == 0
+            node.start()
+        world.run()
         assert node.running == "0.8.0"
+        assert node.lost() == set()
         assert world.state()["failed"] == ["0.8.1"]
 
 
@@ -578,6 +740,8 @@ class TestReleaseFile:
             ("lock", {"url": "x", "sha256": "short"}),
             ("image", "example/dnsmesh-node:latest"),
             ("image", "--privileged example@sha256:" + "0" * 64),
+            ("image", "--help@sha256:" + "0" * 64),
+            ("lock", {"url": "file:///etc/passwd", "sha256": "0" * 64}),
         ],
     )
     def test_bad_field(self, world, field, value):
@@ -610,12 +774,54 @@ def test_changing_the_docker_image_keeps_the_rest_of_env(tmp_path):
     assert env.stat().st_mode & 0o777 == 0o600
 
 
-def test_old_write_ahead_log_is_not_applied_to_a_restored_database(world):
-    updater = nu.Updater(world.settings, world.trusted, world.state_dir)
-    folders = [str(world.node.data)]
-    updater.save_data(folders)
-    (world.node.data / "dmp.db-wal").write_bytes(b"from the new version")
-    (world.node.data / "operator.key").write_text("not a database")
-    updater.restore_data(folders)
-    names = {path.name for path in world.node.data.iterdir()}
-    assert names == {"dmp.db", "operator.key"}
+class TestDatabases:
+    def saved(self, world):
+        updater = world.updater()
+        folders = [str(world.node.data)]
+        return updater, {"folders": folders, "saved": updater.save_data(folders)}
+
+    def test_newer_write_ahead_log_is_not_applied(self, world):
+        data = world.node.data
+        updater, journal = self.saved(world)
+        conn = sqlite3.connect(data / "dmp.db", isolation_level=None)
+        conn.execute("PRAGMA journal_mode = WAL")
+        conn.execute("INSERT INTO records VALUES ('newer')")
+        assert (data / "dmp.db-wal").stat().st_size > 0
+        (data / "operator.key").write_text("not a database")
+        updater.restore_data(journal)
+        assert {path.name for path in data.iterdir()} == {"dmp.db", "operator.key"}
+        assert "newer" not in world.node.values()
+        conn.close()
+
+    def test_finds_databases_by_what_is_in_them(self, world):
+        data = world.node.data
+        (data / "dmp.db").rename(data / "records")
+        (data / "notes.db").write_text("not a database")
+        assert [name for _, name, _ in self.saved(world)[1]["saved"]] == ["records"]
+
+    def test_links_made_by_the_node_are_not_followed(self, world, tmp_path):
+        data, victim = world.node.data, tmp_path / "victim"
+        updater, journal = self.saved(world)
+        victim.write_text("belongs to root")
+        for name in ("dmp.db", ".dmp.db.restore"):
+            (data / name).unlink(missing_ok=True)
+            (data / name).symlink_to(victim)
+        updater.restore_data(journal)
+        assert victim.read_text() == "belongs to root"
+        assert not (data / "dmp.db").is_symlink()
+        assert world.node.lost() == set()
+
+        moved = data.rename(tmp_path / "elsewhere")
+        data.symlink_to(moved)
+        with pytest.raises(OSError):
+            updater.restore_data(journal)
+        with pytest.raises(OSError):
+            updater.save_data(journal["folders"])
+
+    def test_incomplete_copy_changes_nothing(self, world):
+        updater, journal = self.saved(world)
+        with open(updater.backup / "0/dmp.db", "ab") as copy:
+            copy.truncate(100)
+        with pytest.raises(nu.UpdateError, match="not complete"):
+            updater.restore_data(journal)
+        assert world.node.lost() == set()

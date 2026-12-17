@@ -18,7 +18,13 @@ PROGRAM=/usr/local/sbin/dnsmesh-node-update
 REPO="${DNSMESH_REPO:-oscarvalenzuelab/DNSMeshProtocol}"
 BRANCH="${DNSMESH_BRANCH:-main}"
 RAW_BASE="https://raw.githubusercontent.com/${REPO}/${BRANCH}/deploy/auto-update"
-UNIT_FILES="dnsmesh-node-update.service dnsmesh-node-update.timer dnsmesh-node-update-recover.service"
+UNIT_FILES="dnsmesh-node-update.service dnsmesh-node-update.timer dnsmesh-node-update-restore.service dnsmesh-node-update-recover.service"
+
+# Replace a file in one step, so a power cut leaves the old one or the new one.
+put() {
+    install -o root -g root -m "$3" "$1" "$2.new"
+    mv -f "$2.new" "$2"
+}
 
 step() { printf '==> %s\n' "$*"; }
 die()  { printf 'error: %s\n' "$*" >&2; exit 1; }
@@ -37,6 +43,11 @@ done
 
 [[ $EUID -eq 0 ]] || die "this script needs root (run via sudo)"
 
+# The last run may have stopped between the two moves further down.
+if [[ ! -e "$INSTALL_DIR/venv" && -L "$INSTALL_DIR/.venv.new" ]]; then
+    mv -T "$INSTALL_DIR/.venv.new" "$INSTALL_DIR/venv"
+fi
+
 if [[ -f /etc/systemd/system/dnsmesh-node.service && -e "$INSTALL_DIR/venv" ]]; then
     KIND=native CONF_DIR=/etc/dnsmesh
 elif [[ -f "$INSTALL_DIR/compose.yml" && -f "$INSTALL_DIR/.env" ]]; then
@@ -50,30 +61,42 @@ compose() {
     docker compose --env-file "$INSTALL_DIR/.env" -f "$INSTALL_DIR/compose.yml" "$@"
 }
 
+mkdir -p -m 0700 /var/lib/dnsmesh-update
+exec 9>>/var/lib/dnsmesh-update/lock
+flock -n 9 || die "an update is running. Try again in a few minutes."
+
 if [[ $REMOVE -eq 1 ]]; then
     step "Turning updates off"
     [[ ! -e /var/lib/dnsmesh-update/in-progress.json ]] \
         || die "an update is in progress. Run '$PROGRAM --config $CONF' first."
     systemctl disable --now dnsmesh-node-update.timer 2>/dev/null || true
-    systemctl disable dnsmesh-node-update-recover.service 2>/dev/null || true
-    if [[ $KIND = docker ]]; then
-        image=$(sed -n 's/^DMP_IMAGE=//p' "$INSTALL_DIR/.env")
-        sed -i '/^DMP_IMAGE=/d' "$INSTALL_DIR/.env"
+    systemctl disable dnsmesh-node-update-restore.service \
+        dnsmesh-node-update-recover.service 2>/dev/null || true
+    if [[ $KIND = docker ]] && grep -q '^DMP_IMAGE=' "$INSTALL_DIR/.env"; then
         # Without DMP_IMAGE, compose.yml asks for a tag such as latest. Point
         # it at what runs now, or the next start could bring an old one back.
-        tag=$(compose config --images | grep dnsmesh-node | head -n1)
-        [[ -z "$image" || -z "$tag" ]] || docker tag "$image" "$tag"
+        image=$(sed -n 's/^DMP_IMAGE=//p' "$INSTALL_DIR/.env")
+        sed '/^DMP_IMAGE=/d' "$INSTALL_DIR/.env" > "$INSTALL_DIR/.env.new"
+        tag=$(docker compose --env-file "$INSTALL_DIR/.env.new" \
+            -f "$INSTALL_DIR/compose.yml" config --images | grep dnsmesh-node | head -n1)
+        docker tag "$image" "$tag"
+        chmod --reference="$INSTALL_DIR/.env" "$INSTALL_DIR/.env.new"
+        chown --reference="$INSTALL_DIR/.env" "$INSTALL_DIR/.env.new"
+        mv -f "$INSTALL_DIR/.env.new" "$INSTALL_DIR/.env"
+    fi
+    if [[ $KIND = docker ]]; then
         rm -f /opt/dnsmesh/update.conf /opt/dnsmesh/update-keys
     else
         rm -f /etc/dnsmesh/update.conf /etc/dnsmesh/update-keys
     fi
+    # state.json stays, so turning updates on again does not forget which
+    # releases were withdrawn or did not work here.
+    rm -rf /var/lib/dnsmesh-update/backup
     rm -f /etc/systemd/system/dnsmesh-node-update.service \
         /etc/systemd/system/dnsmesh-node-update.timer \
+        /etc/systemd/system/dnsmesh-node-update-restore.service \
         /etc/systemd/system/dnsmesh-node-update-recover.service \
-        /usr/local/sbin/dnsmesh-node-update \
-        /var/lib/dnsmesh-update/state.json \
-        /var/lib/dnsmesh-update/lock
-    rmdir /var/lib/dnsmesh-update 2>/dev/null || true
+        /usr/local/sbin/dnsmesh-node-update
     systemctl daemon-reload
     step "Done. This node no longer updates itself."
     exit 0
@@ -139,36 +162,39 @@ else
     fi
 fi
 
-if [[ ! -f "$CONF" ]]; then
+# Off until the check below has passed.
+if [[ -f "$CONF" ]]; then
+    sed 's/^ENABLED=.*/ENABLED=0/' "$CONF" > "$TMP/update.conf"
+    [[ -z "$DELAY" ]] || sed -i "s/^DELAY_HOURS=.*/DELAY_HOURS=$DELAY/" "$TMP/update.conf"
+else
     {
-        echo "ENABLED=1"
+        echo "ENABLED=0"
         echo "KIND=$KIND"
         echo "# Hours to wait after a release."
         echo "DELAY_HOURS=${DELAY:-24}"
         [[ -z "${DNSMESH_MANIFEST_URL:-}" ]] || echo "MANIFEST_URL=$DNSMESH_MANIFEST_URL"
-    } > "$CONF"
-else
-    sed -i 's/^ENABLED=.*/ENABLED=1/' "$CONF"
-    [[ -z "$DELAY" ]] || sed -i "s/^DELAY_HOURS=.*/DELAY_HOURS=$DELAY/" "$CONF"
+    } > "$TMP/update.conf"
 fi
-chown root:root "$CONF"
-chmod 0644 "$CONF"
-install -o root -g root -m 0644 "$TMP/release-keys" "$CONF_DIR/update-keys"
-install -o root -g root -m 0755 "$TMP/dnsmesh-node-update" "$PROGRAM"
+put "$TMP/update.conf" "$CONF" 0644
+put "$TMP/release-keys" "$CONF_DIR/update-keys" 0644
+put "$TMP/dnsmesh-node-update" "$PROGRAM" 0755
+for unit in $UNIT_FILES; do
+    sed "s#@CONFIG@#$CONF#" "$TMP/$unit" > "$TMP/unit"
+    put "$TMP/unit" "/etc/systemd/system/$unit" 0644
+done
+systemctl daemon-reload
 
 step "Checking"
 "$PROGRAM" --config "$CONF" --check \
-    || die "the check failed, so updates are not turned on"
+    || die "the check failed, so updates are turned off. Run this again when it is fixed."
 
-for unit in $UNIT_FILES; do
-    sed "s#@CONFIG@#$CONF#" "$TMP/$unit" > "/etc/systemd/system/$unit"
-    chmod 0644 "/etc/systemd/system/$unit"
-done
-systemctl daemon-reload
-systemctl enable dnsmesh-node-update-recover.service 2>/dev/null
+systemctl enable dnsmesh-node-update-restore.service \
+    dnsmesh-node-update-recover.service 2>/dev/null
 systemctl enable --now dnsmesh-node-update.timer 2>/dev/null
+sed 's/^ENABLED=.*/ENABLED=1/' "$CONF" > "$TMP/update.conf"
+put "$TMP/update.conf" "$CONF" 0644
 
 step "Done. This node now updates itself."
 echo "    Last result:  sudo $PROGRAM --config $CONF --status"
-echo "    Everything:   journalctl -u dnsmesh-node-update"
+echo "    Everything:   journalctl -u 'dnsmesh-node-update*'"
 echo "    Settings:     $CONF"

@@ -12,11 +12,13 @@ import argparse
 import datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -37,17 +39,22 @@ WATCH_SECONDS = 120  # to stay healthy after an update
 WATCH_OLD_SECONDS = 30  # to stay healthy after going back
 PROBE_EVERY = 5
 MIN_FREE_BYTES = 500 * 1024 * 1024
-MAX_INTERRUPTED = 2
+MAX_MISSES = 3  # bad answers in a row that make a healthy node unhealthy
+MAX_ATTEMPTS = 2  # for one version, when it could not be judged
 
-NOERROR, SERVFAIL, NXDOMAIN = 0, 2, 3
+NOERROR, SERVFAIL = 0, 2
 
 
 class UpdateError(Exception):
-    """Something went wrong. The node is as it was; the next run tries again."""
+    """Something went wrong. Raised before the node was touched, this ends the
+    run and the next one tries again. Later it makes the node go back."""
 
 
 class NodeDown(Exception):
     """Neither version works. Needs a person."""
+
+
+SIDECARS = ("-wal", "-shm", "-journal")
 
 
 def log(message: str) -> None:
@@ -97,6 +104,54 @@ def write_file(path: Path, data: bytes, like: os.stat_result | None = None) -> N
     fsync_dir(path.parent)
 
 
+def copy_file(source: int, name: str, target: int, new_name: str) -> int:
+    """Copy a file between two open directories, with its owner and mode.
+
+    One of them belongs to the user the node runs as. So this never follows a
+    link there, and never writes to a file that exists.
+    """
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(name, flags, dir_fd=source), "rb") as old:
+        info = os.fstat(old.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise UpdateError(f"{name} is not a plain file")
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+        with os.fdopen(os.open(new_name, flags, 0o600, dir_fd=target), "wb") as new:
+            shutil.copyfileobj(old, new)
+            os.fchown(new.fileno(), info.st_uid, info.st_gid)
+            os.fchmod(new.fileno(), info.st_mode & 0o7777)
+            new.flush()
+            os.fsync(new.fileno())
+            return new.tell()
+
+
+def open_dir(path: str | Path) -> int:
+    return os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+
+
+def unlink_if_there(name: str, folder: int) -> None:
+    try:
+        os.unlink(name, dir_fd=folder)
+    except FileNotFoundError:
+        pass
+
+
+def databases(folder: int) -> list[str]:
+    """Names of the sqlite files in an open directory, with their logs."""
+    found = []
+    for name in sorted(os.listdir(folder)):
+        if name.endswith(SIDECARS) or not stat.S_ISREG(
+            os.stat(name, dir_fd=folder, follow_symlinks=False).st_mode
+        ):
+            continue
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=folder)
+        with os.fdopen(fd, "rb") as file:
+            if file.read(16) == b"SQLite format 3\0":
+                found.append(name)
+    logs = [name + end for name in found for end in SIDECARS]
+    return found + [name for name in logs if name in os.listdir(folder)]
+
+
 def read_env(path: Path) -> dict[str, str]:
     """Read KEY=VALUE lines."""
     out: dict[str, str] = {}
@@ -126,7 +181,7 @@ def fetch(url: str, limit: int) -> bytes:
     try:
         with urllib.request.urlopen(url, timeout=30) as response:
             data = response.read(limit + 1)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, http.client.HTTPException) as exc:
         raise UpdateError(f"cannot download {url}: {exc}") from exc
     if len(data) > limit:
         raise UpdateError(f"{url} is larger than {limit} bytes")
@@ -186,7 +241,11 @@ def parse_manifest(data: bytes) -> dict:
     for field in ("wheel", "lock"):
         item = found.get(field)
         need(isinstance(item, dict), field)
-        need(isinstance(item.get("url"), str), f"{field} url")
+        need(
+            isinstance(item.get("url"), str)
+            and re.fullmatch(r"https?://[!-~]+", item["url"]) is not None,
+            f"{field} url",
+        )
         need(
             isinstance(item.get("sha256"), str)
             and re.fullmatch(r"[0-9a-f]{64}", item["sha256"]) is not None,
@@ -194,7 +253,7 @@ def parse_manifest(data: bytes) -> dict:
         )
     need(
         isinstance(found.get("image"), str)
-        and re.fullmatch(r"[a-z0-9./:_-]+@sha256:[0-9a-f]{64}", found["image"])
+        and re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[0-9a-f]{64}", found["image"])
         is not None,
         "image",
     )
@@ -219,7 +278,10 @@ def dns_question(name: str) -> bytes:
 
 
 def rcode_of(question: bytes, answer: bytes) -> int | None:
+    """The response code, or None when this is not an answer to the question."""
     if len(answer) < 12 or answer[:2] != question[:2] or not answer[2] & 0x80:
+        return None
+    if answer[12 : len(question)].lower() != question[12:].lower():
         return None
     return answer[3] & 0x0F
 
@@ -247,7 +309,9 @@ def ask_tcp(host: str, port: int, name: str) -> int | None:
         with socket.create_connection((host, port), timeout=3) as sock:
             sock.sendall(struct.pack(">H", len(question)) + question)
             answer = b""
-            while len(answer) < 14:
+            while len(answer) < 2 or len(answer) < 2 + int.from_bytes(
+                answer[:2], "big"
+            ):
                 chunk = sock.recv(4096)
                 if not chunk:
                     return None
@@ -262,8 +326,10 @@ def http_ok(host: str, port: int) -> bool:
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     try:
         with opener.open(f"http://{address}:{port}/health", timeout=5) as response:
+            if not response.url.endswith(f":{port}/health"):
+                return False  # It sent us somewhere else.
             return json.loads(response.read(4096)).get("status") == "ok"
-    except (OSError, ValueError, AttributeError):
+    except (OSError, ValueError, AttributeError, http.client.HTTPException):
         return False
 
 
@@ -272,6 +338,15 @@ def loopback(host: str | None) -> str:
     if not host or host == "0.0.0.0":
         return "127.0.0.1"
     return "::1" if host == "::" else host
+
+
+def database_dirs(env: dict[str, str]) -> list[Path]:
+    """The directories the node keeps its databases in."""
+    paths = {"DMP_DB_PATH": "/var/lib/dmp/dmp.db"}
+    for key, value in env.items():
+        if key.startswith("DMP_") and key.endswith("_DB_PATH") and value:
+            paths[key] = value
+    return sorted({Path(value).parent for value in paths.values()})
 
 
 # ---- the two kinds of install ---------------------------------------------
@@ -305,7 +380,8 @@ class Native:
         version = release["version"]
         target = self.releases / version
         ready = target / ".ready"
-        if ready.exists():
+        contents = f"{release['wheel']['sha256']} {release['lock']['sha256']}"
+        if ready.exists() and ready.read_text() == contents:
             return str(target)
         if target.exists():
             if str(target.resolve()) == self.current():
@@ -326,8 +402,8 @@ class Native:
             run(*pip, "--no-deps", "--no-index", str(wheel))
         if self.version_of(str(target)) != version:
             raise UpdateError(f"the wheel is not version {version}")
-        ready.touch()
         os.sync()
+        write_file(ready, contents.encode())
         return str(target)
 
     def switch(self, target: str) -> None:
@@ -365,16 +441,11 @@ class Native:
         )
 
     def data_dirs(self) -> list[Path]:
-        paths = {"DMP_DB_PATH": "/var/lib/dmp/dmp.db"}
-        for key, value in self.node_env().items():
-            if key.endswith("_DB_PATH") and value:
-                paths[key] = value
-        return sorted({Path(value).parent for value in paths.values()})
+        return database_dirs(self.node_env())
 
-    def clean(self, keep: set[str]) -> None:
-        for path in self.releases.iterdir():
-            if path.is_dir() and str(path.resolve()) not in keep:
-                shutil.rmtree(path, ignore_errors=True)
+    def remove(self, target: str) -> None:
+        if Path(target).parent == self.releases:
+            shutil.rmtree(target, ignore_errors=True)
 
 
 class Docker:
@@ -462,33 +533,47 @@ class Docker:
 
     def data_dirs(self) -> list[Path]:
         found = self.inspect()
-        wanted = Path(self.node_env().get("DMP_DB_PATH", "/var/lib/dmp/dmp.db")).parent
-        for mount in found["Mounts"] if found else []:
-            if Path(mount["Destination"]) == wanted:
-                return [Path(mount["Source"])]
-        raise UpdateError(f"{wanted} is not a volume, so its data cannot be copied")
+        mounts = {
+            Path(mount["Destination"]): Path(mount["Source"])
+            for mount in (found["Mounts"] if found else [])
+        }
+        out = set()
+        for folder in database_dirs(self.node_env()):
+            inside = [folder, *folder.parents]
+            mount = next((path for path in inside if path in mounts), None)
+            if mount is None:
+                raise UpdateError(f"{folder} is not a volume, so it cannot be copied")
+            out.add(mounts[mount] / folder.relative_to(mount))
+        return sorted(out)
 
-    def clean(self, keep: set[str]) -> None:
-        names = {image.split("@")[0].rsplit(":", 1)[0] for image in keep}
-        for name in names:
-            listed = run(
-                *("docker", "image", "ls", "--digests", name, "--format"),
-                "{{.Repository}}@{{.Digest}}",
-            )
-            for image in set(listed.splitlines()):
-                digest = image.split("@")[-1]
-                if digest == "<none>" or any(k.endswith(digest) for k in keep):
-                    continue
-                try:
-                    run("docker", "image", "rm", image)
-                except UpdateError:
-                    pass  # Something else uses it.
+    def remove(self, target: str) -> None:
+        try:
+            run("docker", "image", "rm", target)
+        except UpdateError:
+            pass  # Already gone, or something else uses it.
 
 
 # ---- the update itself ----------------------------------------------------
 
 
 class Updater:
+    """Installs a release, and goes back when it does not work.
+
+    Everything after the node is stopped is written down first, in a file
+    called the journal. Its `phase` says how far the update got:
+
+    stopped    the node is being stopped and its databases copied
+    trying     the new version may be running
+    back       the new version does not work, the old one is being started
+    restoring  the old databases are being put back, so nothing may run
+    restored   the old version is being started on the old databases
+    gave up    the old version does not work either, and a person has to look
+    done       there is a result, and it only has to be noted
+
+    The databases are only ever replaced in `restoring`, and there is no way
+    back into that phase. So what a working node stored later is never lost.
+    """
+
     def __init__(self, settings: dict[str, str], keys: Path, state_dir: Path) -> None:
         self.settings = settings
         self.keys = keys
@@ -504,7 +589,7 @@ class Updater:
     # -- notes kept between runs
 
     def state(self) -> dict:
-        empty = {"serial": 0, "failed": [], "interrupted": {}, "last": None}
+        empty = {"serial": 0, "failed": [], "attempts": {}, "targets": [], "last": None}
         if not self.state_file.exists():
             return empty
         try:
@@ -515,21 +600,31 @@ class Updater:
     def save_state(self, state: dict) -> None:
         write_file(self.state_file, json.dumps(state, indent=2).encode())
 
-    def save_journal(self, journal: dict) -> None:
+    def enter(self, journal: dict, phase: str) -> None:
+        journal["phase"] = phase
         write_file(self.journal_file, json.dumps(journal, indent=2).encode())
 
-    def finish(self, state: dict, result: str) -> None:
-        """Note the result first, then forget the update was in progress."""
+    def note(self, state: dict, result: str) -> None:
         stamp = datetime.datetime.now(datetime.timezone.utc)
         state["last"] = {
             "at": stamp.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "result": result,
         }
         self.save_state(state)
+
+    def conclude(self, state: dict, journal: dict, result: str, failed: bool) -> None:
+        """The update is over. The backup stays until the next one."""
+        journal["result"], journal["failed"] = result, failed
+        self.enter(journal, "done")
+        self.finish(state, journal)
+
+    def finish(self, state: dict, journal: dict) -> None:
+        if journal["failed"] and journal["version"] not in state["failed"]:
+            state["failed"].append(journal["version"])
+        self.note(state, journal["result"])
         self.journal_file.unlink(missing_ok=True)
         fsync_dir(self.dir)
-        shutil.rmtree(self.backup, ignore_errors=True)
-        log(result)
+        log(journal["result"])
 
     # -- what to install
 
@@ -540,7 +635,7 @@ class Updater:
         return parse_manifest(data)
 
     def reason_to_wait(
-        self, release: dict, state: dict, installed: str, now: bool
+        self, release: dict, state: dict, installed: str, now: bool, retry: bool
     ) -> str | None:
         """Why this release is not installed right now, or None to install it."""
         version = release["version"]
@@ -556,12 +651,15 @@ class Updater:
                 f"{version} has to be installed by hand on {installed}. See "
                 "https://github.com/oscarvalenzuelab/DNSMeshProtocol/releases"
             )
+        if retry:
+            return None
+        again = "Waiting for a newer one. To try it again now, use --retry"
+        if version in state["failed"]:
+            return f"{version} did not work on this node before. {again}"
+        if state["attempts"].get(version, 0) >= MAX_ATTEMPTS:
+            return f"{version} could not be installed {MAX_ATTEMPTS} times. {again}"
         if now:
             return None
-        if version in state["failed"]:
-            return (
-                f"{version} did not work on this node before. Waiting for a newer one"
-            )
         try:
             delay = float(self.settings.get("DELAY_HOURS", "24"))
         except ValueError as exc:
@@ -573,12 +671,18 @@ class Updater:
 
     # -- health
 
+    def process(self) -> str | None:
+        try:
+            return self.node.process()
+        except UpdateError:
+            return None
+
     def probe(self) -> dict[str, int | None] | None:
         """DNS response codes over both transports, or None when unhealthy."""
         try:
             http_host, http_port, dns_host, dns_port = self.node.addresses()
             name = self.node.node_env().get("DMP_DOMAIN") or "dnsmesh.invalid"
-        except UpdateError:
+        except (UpdateError, OSError, ValueError):
             return None
         if not http_ok(http_host, http_port):
             return None
@@ -589,13 +693,11 @@ class Updater:
 
     @staticmethod
     def good(before: dict[str, int | None], after: dict[str, int | None]) -> bool:
-        """Every transport that worked before still gives a useful answer."""
-        for transport, code in before.items():
-            if code is None:
-                continue
-            if after[transport] not in (code, NOERROR, NXDOMAIN):
-                return False
-        return True
+        """Every transport that worked before answers the same, or better."""
+        return all(
+            code is None or after[transport] in (code, NOERROR)
+            for transport, code in before.items()
+        )
 
     def watch(self, before: dict[str, int | None], seconds: int) -> str | None:
         """Wait until the node has been healthy for `seconds`.
@@ -605,62 +707,85 @@ class Updater:
         started = time.monotonic()
         healthy_since = None
         first_process = None
+        misses = 0
         while True:
-            process = self.node.process()
-            if process and first_process and process != first_process:
-                return "the node restarted"
-            first_process = first_process or process
+            process = self.process()
             answers = self.probe() if process else None
+            for seen in (process, self.process()):
+                first_process = first_process or seen
+                if seen and seen != first_process:
+                    return "the node restarted"
             clock = time.monotonic()
             if answers is not None and self.good(before, answers):
+                misses = 0
                 healthy_since = clock if healthy_since is None else healthy_since
                 if clock - healthy_since >= seconds:
                     return None
             elif healthy_since is not None:
-                return "the node stopped answering"
+                misses += 1
+                if misses >= MAX_MISSES:
+                    return "the node stopped answering"
             elif clock - started >= START_SECONDS:
                 return f"the node did not answer within {START_SECONDS} seconds"
             time.sleep(PROBE_EVERY)
 
     # -- data
 
-    @staticmethod
-    def databases(folder: Path) -> list[Path]:
-        names = re.compile(r".+\.(db|sqlite3?)(-wal|-shm|-journal)?")
-        return sorted(
-            path
-            for path in folder.iterdir()
-            if path.is_file() and not path.is_symlink() and names.fullmatch(path.name)
-        )
-
-    def save_data(self, folders: list[str]) -> None:
+    def save_data(self, folders: list[str]) -> list[list]:
+        """Copy the databases. Returns [folder number, name, size] of each."""
         shutil.rmtree(self.backup, ignore_errors=True)
         self.backup.mkdir(mode=0o700)
+        saved = []
         for number, folder in enumerate(folders):
-            into = self.backup / str(number)
-            into.mkdir()
-            for path in self.databases(Path(folder)):
-                shutil.copy2(path, into / path.name)
-                info = path.stat()
-                os.chown(into / path.name, info.st_uid, info.st_gid)
+            (self.backup / str(number)).mkdir()
+            live, copy = open_dir(folder), open_dir(self.backup / str(number))
+            try:
+                for name in databases(live):
+                    saved.append([number, name, copy_file(live, name, copy, name)])
+            finally:
+                os.close(live)
+                os.close(copy)
         os.sync()
+        return saved
 
-    def restore_data(self, folders: list[str]) -> None:
-        for number, folder in enumerate(folders):
-            saved = self.backup / str(number)
-            # Also removes a -wal file that did not exist at the time of the
-            # copy. Sqlite would apply it to the older database.
-            for path in self.databases(Path(folder)):
-                path.unlink()
-            for path in sorted(saved.iterdir()):
-                shutil.copy2(path, Path(folder) / path.name)
-                info = path.stat()
-                os.chown(Path(folder) / path.name, info.st_uid, info.st_gid)
-        os.sync()
+    def restore_data(self, journal: dict) -> None:
+        """Put the copied databases back. Can be repeated after a power cut.
+
+        First everything is copied next to the live files, so a full disk or a
+        missing backup changes nothing.
+        """
+        for number, name, size in journal["saved"]:
+            if (self.backup / str(number) / name).stat().st_size != size:
+                raise UpdateError(f"the copy of {name} is not complete")
+        for number, folder in enumerate(journal["folders"]):
+            names = [name for n, name, _ in journal["saved"] if n == number]
+            live, copy = open_dir(folder), open_dir(self.backup / str(number))
+            try:
+                for name in names:
+                    unlink_if_there(f".{name}.restore", live)
+                    copy_file(copy, name, live, f".{name}.restore")
+                # A log that is newer than the copy would be applied to it.
+                for name in names:
+                    for end in SIDECARS:
+                        unlink_if_there(name + end, live)
+                for name in names:
+                    os.replace(
+                        f".{name}.restore", name, src_dir_fd=live, dst_dir_fd=live
+                    )
+                os.fsync(live)
+            finally:
+                os.close(live)
+                os.close(copy)
 
     def check_space(self, folders: list[Path]) -> None:
-        size = sum(p.stat().st_size for f in folders for p in self.databases(f))
-        for place in (self.dir, self.node.root):
+        size = 0
+        for folder in folders:
+            fd = open_dir(folder)
+            try:
+                size += sum(os.stat(n, dir_fd=fd).st_size for n in databases(fd))
+            finally:
+                os.close(fd)
+        for place in (self.dir, self.node.root, *folders):
             free = shutil.disk_usage(place).free
             if free < MIN_FREE_BYTES + 2 * size:
                 raise UpdateError(f"only {free // 1024 ** 2} MB free at {place}")
@@ -673,9 +798,8 @@ class Updater:
         before = self.probe()
         if before is None or before["udp"] in (None, SERVFAIL):
             raise UpdateError("the node is not healthy now, so it is not updated")
-        if before["tcp"] == SERVFAIL:
+        if before["tcp"] in (None, SERVFAIL):
             before["tcp"] = None
-        if before["tcp"] is None:
             log("the node does not answer DNS over TCP, so that is not checked")
         folders = self.node.data_dirs()
         self.check_space(folders)
@@ -683,6 +807,10 @@ class Updater:
         log(f"getting {version} ready")
         new = self.node.prepare(release)
 
+        state["attempts"][version] = state["attempts"].get(version, 0) + 1
+        if new not in state["targets"]:
+            state["targets"].append(new)
+        self.save_state(state)
         journal = {
             "version": version,
             "installed": installed,
@@ -690,112 +818,190 @@ class Updater:
             "new": new,
             "before": before,
             "folders": [str(folder) for folder in folders],
-            "saved": False,
-            "restore": False,
+            "saved": None,
+            "cuts": 0,
+            "problem": None,
+            "failed": False,
         }
-        self.save_journal(journal)
-        problem = None
+        self.enter(journal, "stopped")
         try:
             log(f"switching from {installed} to {version}")
             self.node.stop()
-            self.save_data(journal["folders"])
-            journal["saved"] = True
-            self.save_journal(journal)
+            journal["saved"] = self.save_data(journal["folders"])
+            self.enter(journal, "trying")
             self.node.switch(new)
             self.node.start()
             problem = self.watch(before, WATCH_SECONDS)
-        except (UpdateError, OSError) as exc:
-            problem = str(exc)
-        if problem is None:
-            self.finish(state, f"updated from {installed} to {version}")
-            try:
-                self.node.clean({old, new})
-            except (UpdateError, OSError) as exc:
-                log(f"could not remove old versions: {exc}")
-            return 0
+        except Exception as exc:  # Whatever it is, the node has to run again.
+            problem = str(exc) or type(exc).__name__
+        if problem is not None:
+            self.go_back(state, journal, problem)
+            return 1
+        self.conclude(state, journal, f"updated from {installed} to {version}", False)
+        self.remove_old(state, {old, new})
+        return 0
 
-        log(f"{version} does not work here: {problem}")
-        self.go_back(journal)
-        if version not in state["failed"]:
-            state["failed"].append(version)
-        self.finish(state, f"went back to {installed}, because: {problem}")
-        return 1
+    def remove_old(self, state: dict, keep: set[str]) -> None:
+        """Only what this program installed, so never something put by hand."""
+        for target in [t for t in state["targets"] if t not in keep]:
+            self.node.remove(target)
+            state["targets"].remove(target)
+        self.save_state(state)
 
-    def go_back(self, journal: dict) -> None:
-        """Run the old version again. Safe to repeat after a power cut."""
+    def go_back(self, state: dict, journal: dict, problem: str) -> None:
+        """Run the old version again, from whatever phase the update is in."""
+        log(f"{journal['version']} is not installed: {problem}")
         log(f"going back to {journal['installed']}")
-        problem = "its database was being put back"
-        if not journal["restore"]:
-            problem = self.start_old(journal)
-            if problem is None:
-                return
-            log(f"{journal['installed']} does not work either: {problem}")
-        if journal["saved"]:
-            log("putting back the database from before the update")
-            journal["restore"] = True
-            self.save_journal(journal)
-            problem = self.start_old(journal)
-            if problem is None:
-                return
-        journal["down"] = True
-        self.save_journal(journal)
-        raise NodeDown(f"the node is down and needs a person: {problem}")
+        try:
+            if journal["phase"] in ("stopped", "trying"):
+                # A version that never ran has not failed. See MAX_ATTEMPTS.
+                journal["failed"] = self.node.current() == journal["new"]
+                journal["problem"] = problem
+                self.enter(journal, "back")
+            trouble = self.run_old(journal)
+        except Exception as exc:
+            trouble = str(exc) or type(exc).__name__
+        if trouble is not None:
+            self.ask_for_help(state, journal, trouble)
+        self.conclude(
+            state,
+            journal,
+            f"went back to {journal['installed']}, because: {journal['problem']}",
+            journal["failed"],
+        )
+
+    def ask_for_help(self, state: dict, journal: dict, trouble: str) -> None:
+        message = (
+            f"the node is down and needs a person: {trouble}. Its databases "
+            f"from before the update are in {self.backup}"
+        )
+        try:
+            # From here on a person may repair the node at any time, so the
+            # next runs only try to start it, and leave its data alone.
+            self.enter(journal, "gave up")
+            self.note(state, message)
+        except OSError as exc:
+            log(f"cannot write in {self.dir}: {exc}")
+        raise NodeDown(message)
+
+    def run_old(self, journal: dict) -> str | None:
+        """Returns what is wrong, or None when the old version works."""
+        if journal["phase"] == "back":
+            trouble = self.start_old(journal)
+            if trouble is None or journal["saved"] is None:
+                return trouble
+            log(f"{journal['installed']} does not work either: {trouble}")
+            self.node.stop()
+            self.enter(journal, "restoring")
+        if journal["phase"] == "restoring":
+            self.node.stop()
+            self.restore(journal)
+        return self.start_old(journal)
+
+    def restore(self, journal: dict) -> None:
+        log("putting back the databases from before the update")
+        try:
+            self.restore_data(journal)
+        except Exception:
+            # Not again later: by then a person may have repaired the node.
+            self.enter(journal, "gave up")
+            raise
+        self.enter(journal, "restored")
 
     def start_old(self, journal: dict) -> str | None:
+        self.node.stop()
+        self.node.switch(journal["old"])
+        self.node.start()
+        return self.watch(journal["before"], WATCH_OLD_SECONDS)
+
+    # -- after a power cut, or when somebody killed this program
+
+    def journal(self) -> dict | None:
+        if not self.journal_file.exists():
+            return None
+        return json.loads(self.journal_file.read_text())
+
+    def finish_restore(self) -> int:
+        """Runs at boot before the node, which must not see half of its data."""
+        journal = self.journal()
+        if journal and journal["phase"] == "restoring":
+            self.restore(journal)
+        return 0
+
+    def recover(self, state: dict, journal: dict) -> None:
+        """Finish an update that was cut off."""
+        phase, version = journal["phase"], journal["version"]
+        log(f"the update to {version} was not finished ({phase})")
+        if phase == "done":
+            self.finish(state, journal)
+            return
+        problem = "it was cut off"
+        if phase not in ("stopped", "restoring"):
+            journal["cuts"] += 1
+            self.enter(journal, phase)
+            running = self.node.current()
+            if phase == "trying" and journal["cuts"] >= MAX_ATTEMPTS:
+                problem = f"it was cut off {journal['cuts']} times"
+            elif phase != "back" or running != journal["new"]:
+                # A node that works is left alone, whoever made it work.
+                if phase == "trying" and self.process() is None:
+                    self.start_again()
+                problem = self.watch(journal["before"], WATCH_SECONDS)
+                if problem is None:
+                    self.accept(state, journal, running)
+                    return
+        self.go_back(state, journal, problem)
+
+    def start_again(self) -> None:
+        """The update was cut off before the start, or a person stopped it."""
         try:
-            self.node.stop()
-            if journal["restore"]:
-                self.restore_data(journal["folders"])
-            self.node.switch(journal["old"])
             self.node.start()
-            return self.watch(journal["before"], WATCH_OLD_SECONDS)
-        except (UpdateError, OSError) as exc:
-            return str(exc)
+        except UpdateError as exc:
+            log(f"cannot start the node: {exc}")
 
-    def recover(self, state: dict) -> None:
-        """Clean up after an update that was cut off."""
-        journal = json.loads(self.journal_file.read_text())
-        version = journal["version"]
-        log(f"the update to {version} was not finished")
-        if journal.get("down"):
-            # Somebody may have repaired the node since. Putting the old
-            # database back now would throw away what it stored after that.
-            problem = self.watch(journal["before"], WATCH_OLD_SECONDS)
-            if problem is None:
-                if version not in state["failed"]:
-                    state["failed"].append(version)
-                self.finish(state, f"repaired by hand after {version} did not work")
-                return
-        self.go_back(journal)
-        count = state["interrupted"].get(version, 0) + 1
-        state["interrupted"][version] = count
-        if count >= MAX_INTERRUPTED and version not in state["failed"]:
-            state["failed"].append(version)
-        self.finish(state, f"went back to {journal['installed']} after a cut off")
+    def accept(self, state: dict, journal: dict, running: str) -> None:
+        version, installed = journal["version"], journal["installed"]
+        if running == journal["new"]:
+            result = f"updated from {installed} to {version}"
+        else:
+            problem = journal["problem"] or "it was cut off"
+            result = f"{version} is not installed, because: {problem}"
+        self.conclude(state, journal, result, journal["failed"])
 
-    def main(self, now: bool, check: bool) -> int:
+    def main(self, now: bool, retry: bool) -> int:
         state = self.state()
-        if self.journal_file.exists():
-            if check:
-                log("an update was cut off. The next run goes back first")
-                return 1
-            self.recover(state)
-        if not (now or check) and self.settings.get("ENABLED") != "1":
+        journal = self.journal()
+        if journal:
+            self.recover(state, journal)
+        if not (now or retry) and self.settings.get("ENABLED") != "1":
             log("updates are turned off")
             return 0
         installed = self.node.version_of(self.node.current())
         release = self.release()
-        reason = self.reason_to_wait(release, state, installed, now)
-        if check:
-            log(reason or f"{release['version']} would be installed now")
-            return 0
         if release["serial"] > state["serial"]:
             state["serial"] = release["serial"]
             self.save_state(state)
+        reason = self.reason_to_wait(release, state, installed, now, retry)
         if reason:
             log(reason)
             return 0
         return self.install(release, state, installed)
+
+    def check(self) -> int:
+        """Say what the next run would do, without changing anything."""
+        if self.journal():
+            log("an update was cut off. The next run finishes that first")
+            return 1
+        installed = self.node.version_of(self.node.current())
+        release = self.release()
+        reason = self.reason_to_wait(release, self.state(), installed, False, False)
+        log(reason or f"{release['version']} would be installed now")
+        return 0
+
+    def status(self) -> int:
+        last = self.state()["last"]
+        print(f"{last['at']}  {last['result']}" if last else "no updates yet")
+        return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -805,34 +1011,35 @@ def main(argv: list[str] | None = None) -> int:
         "--state-dir", type=Path, default=Path("/var/lib/dnsmesh-update")
     )
     what = parser.add_mutually_exclusive_group()
+    what.add_argument("--now", action="store_true", help="do not wait")
     what.add_argument(
-        "--now",
+        "--retry",
         action="store_true",
-        help="do not wait, and try again a version that failed here",
+        help="do not wait, and install a version that failed here before",
     )
     what.add_argument("--check", action="store_true", help="say what would happen")
     what.add_argument("--status", action="store_true", help="show the last result")
+    what.add_argument("--finish-restore", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
 
     os.umask(0o022)
     try:
+        keys = args.config.with_name("update-keys")
+        updater = Updater(read_env(args.config), keys, args.state_dir)
+        if args.check:
+            return updater.check()
+        if args.status:
+            return updater.status()
         args.state_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(args.state_dir / "lock", "w") as lock:
-            updater = Updater(
-                read_env(args.config),
-                args.config.with_name("update-keys"),
-                args.state_dir,
-            )
-            if args.status:
-                last = updater.state()["last"]
-                print(f"{last['at']}  {last['result']}" if last else "no updates yet")
-                return 0
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:
                 log("another update is running")
                 return 0
-            return updater.main(args.now, args.check)
+            if args.finish_restore:
+                return updater.finish_restore()
+            return updater.main(args.now, args.retry)
     except (UpdateError, OSError) as exc:
         log(f"error: {exc}")
         return 1

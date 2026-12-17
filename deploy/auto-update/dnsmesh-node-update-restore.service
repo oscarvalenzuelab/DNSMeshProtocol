@@ -1,0 +1,15 @@
+[Unit]
+Description=Finish putting back the dnsmesh-node databases after a power cut
+# The node must not start on half of its data.
+Before=dnsmesh-node.service docker.service dnsmesh-node-update-recover.service
+After=local-fs.target
+RequiresMountsFor=/var/lib/dnsmesh-update
+ConditionPathExists=/var/lib/dnsmesh-update/in-progress.json
+
+[Service]
+Type=oneshot
+# setup.sh fills in the path.
+ExecStart=/usr/local/sbin/dnsmesh-node-update --config @CONFIG@ --finish-restore
+
+[Install]
+WantedBy=multi-user.target
