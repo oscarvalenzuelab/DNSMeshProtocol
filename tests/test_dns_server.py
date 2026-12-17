@@ -1097,6 +1097,43 @@ class TestDMPDnsServerTCP:
         rrset = response.answer[0]
         assert len(rrset) == 10
 
+    @pytest.mark.parametrize("payload", [512, 1232, 4096])
+    def test_tcp_ignores_the_udp_size_of_the_query(self, payload):
+        """Resolvers name their UDP buffer in every query, also over
+        TCP. It says nothing about what they accept over TCP."""
+        store = InMemoryDNSStore()
+        for i in range(40):
+            store.publish_txt_record("big.mesh.test", "X" * 240 + f"-{i:03d}")
+
+        port = _free_port()
+        with DMPDnsServer(store, host="127.0.0.1", port=port):
+            request = dns.message.make_query(
+                "big.mesh.test", dns.rdatatype.TXT, use_edns=0, payload=payload
+            )
+            response, used_tcp = dns.query.udp_with_fallback(
+                request, "127.0.0.1", port=port, timeout=2.0
+            )
+
+        assert used_tcp
+        assert response.rcode() == 0
+        assert len(response.answer[0]) == 40
+
+    def test_tcp_answer_past_the_tcp_limit_is_servfail(self):
+        """Nothing above 65535 bytes fits in a TCP answer."""
+        store = InMemoryDNSStore()
+        for i in range(250):
+            store.publish_txt_record("big.mesh.test", "X" * 300 + f"-{i:03d}")
+
+        port = _free_port()
+        with DMPDnsServer(store, host="127.0.0.1", port=port):
+            request = dns.message.make_query(
+                "big.mesh.test", dns.rdatatype.TXT, use_edns=0, payload=1232
+            )
+            response = dns.query.tcp(request, "127.0.0.1", port=port, timeout=2.0)
+
+        assert response.rcode() == dns.rcode.SERVFAIL
+        assert response.answer == []
+
     def test_tcp_can_be_disabled(self):
         """``tcp_enabled=False`` skips the TCP listener — UDP keeps
         working, TCP connection attempts refuse cleanly."""
