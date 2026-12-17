@@ -57,7 +57,7 @@ journalctl -u 'dnsmesh-node-update*'
 
 ## If it says the node needs a person
 
-Neither version started. The databases from before the update are in
+Neither version works on this node. The databases from before the update are in
 `/var/lib/dnsmesh-update/backup`, and stay there until the next update. The
 updater will try to start the node every hour, but it leaves your data alone.
 Once the node works again, it carries on by itself.

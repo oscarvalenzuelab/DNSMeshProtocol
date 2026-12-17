@@ -21,8 +21,9 @@ from sign_node_release import MANIFEST, ROOT, updater  # noqa: E402
 from dmp.core.heartbeat import HeartbeatRecord  # noqa: E402
 from dmp.server.heartbeat_worker import heartbeat_rrset_name  # noqa: E402
 
-# Hours after signing. The first one has DELAY_HOURS=0, the others wait a day.
-NODES = {"dmp.dnsmesh.pro": 6, "dmp.dnsmesh.io": 36, "dmp.dnsmesh.de": 36}
+# Hours after signing. Merging can take six of them, and a node looks once an hour.
+# The first node has DELAY_HOURS=0 and the others wait a day.
+NODES = {"dmp.dnsmesh.pro": 8, "dmp.dnsmesh.io": 36, "dmp.dnsmesh.de": 36}
 TRIES = 4
 
 

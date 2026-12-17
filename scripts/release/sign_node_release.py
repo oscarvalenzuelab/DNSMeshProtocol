@@ -18,6 +18,7 @@ built here and not in CI.
 from __future__ import annotations
 
 import argparse
+import configparser
 import datetime
 import hashlib
 import importlib.machinery
@@ -39,6 +40,8 @@ KEYS = ROOT / "deploy/auto-update/release-keys"
 LOCK = "requirements-node.lock"
 REPO = "oscarvalenzuelab/DNSMeshProtocol"
 IMAGE = "ovalenzuela/dnsmesh-node"
+# Not just origin/main, because a tag could have that name too.
+MAIN = "refs/remotes/origin/main"
 
 
 def load_updater():
@@ -72,7 +75,7 @@ def download(url: str) -> bytes:
 # ---- what is released now --------------------------------------------------
 
 
-def published(commit: str = "origin/main") -> dict | None:
+def published(commit: str = MAIN) -> dict | None:
     """The release file at a commit, or None. Its signature has to be good."""
     if not git("ls-tree", "--name-only", commit, "--", MANIFEST).strip():
         return None
@@ -82,9 +85,28 @@ def published(commit: str = "origin/main") -> dict | None:
     return json.loads(data)
 
 
+def check_clean() -> None:
+    """This program and the keys have to be the ones on main."""
+    files = ["scripts/release/sign_node_release.py", "deploy/auto-update"]
+    changed = git("diff", "--name-only", MAIN, "--", *files).decode().split()
+    if changed:
+        raise SystemExit(f"not the same as on main: {', '.join(changed)}")
+
+
+def highest_serial() -> int:
+    """Also counts releases that were signed here and are not merged yet."""
+    serials = [0]
+    for commit in git("log", "--format=%H", MAIN, "--", MANIFEST).decode().split():
+        found = published(commit)
+        serials.append(found["serial"] if found else 0)
+    if (ROOT / MANIFEST).exists():
+        serials.append(json.loads((ROOT / MANIFEST).read_text())["serial"])
+    return max(serials)
+
+
 def release_before(current: dict) -> dict:
     """The newest earlier release of a lower version."""
-    commits = git("log", "--format=%H", "origin/main", "--", MANIFEST)
+    commits = git("log", "--format=%H", MAIN, "--", MANIFEST)
     for commit in commits.decode().split():
         found = published(commit)
         if found and updater.version_key(found["version"]) < updater.version_key(
@@ -109,7 +131,20 @@ def source_files(archive: bytes) -> dict[str, bytes]:
     return out
 
 
-def check_wheel(data: bytes, version: str, source: dict[str, bytes]) -> None:
+def check_commands(entry_points: str, setup: str) -> None:
+    """pip makes a program for each of these, so they have to be ours."""
+    found = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+    found.optionxform = str
+    found.read_string(entry_points)
+    for section in found.sections():
+        for name, target in found[section].items():
+            if section != "console_scripts" or f'"{name} = {target}"' not in setup:
+                raise SystemExit(f"the wheel has an unexpected command: {name}")
+
+
+def check_wheel(
+    data: bytes, version: str, source: dict[str, bytes], setup: str
+) -> None:
     """The wheel may only hold the code in the tag, and has to hold all of it."""
     info = f"dnsmesh-{version}.dist-info/"
     code = {}
@@ -123,6 +158,8 @@ def check_wheel(data: bytes, version: str, source: dict[str, bytes]) -> None:
             elif not name.startswith(info) or ".." in name.split("/"):
                 # A .pth file or a .data folder here would run or land anywhere.
                 raise SystemExit(f"the wheel has an unexpected file: {name}")
+            elif name == f"{info}entry_points.txt":
+                check_commands(wheel.read(name).decode(), setup)
     for name, content in code.items():
         if source.get(name) != content:
             raise SystemExit(f"{name} in the wheel is not the one in the tag")
@@ -131,14 +168,14 @@ def check_wheel(data: bytes, version: str, source: dict[str, bytes]) -> None:
         raise SystemExit(f"the wheel is missing {', '.join(missing[:5])}")
 
 
-def find_wheel(version: str, source: dict[str, bytes]) -> dict[str, str]:
+def find_wheel(version: str, source: dict[str, bytes], setup: str) -> dict[str, str]:
     found = json.loads(download(f"https://pypi.org/pypi/dnsmesh/{version}/json"))
     name = f"dnsmesh-{version}-py3-none-any.whl"
     urls = [f["url"] for f in found["urls"] if f["filename"] == name]
     if len(urls) != 1:
         raise SystemExit(f"{name} is not on PyPI")
     data = download(urls[0])
-    check_wheel(data, version, source)
+    check_wheel(data, version, source, setup)
     return {"url": urls[0], "sha256": hashlib.sha256(data).hexdigest()}
 
 
@@ -169,11 +206,11 @@ def check_tag(version: str) -> str:
     if commit not in remote.decode():
         raise SystemExit(f"{tag} on GitHub is not the one here")
     try:
-        git("merge-base", "--is-ancestor", commit, "origin/main")
+        git("merge-base", "--is-ancestor", commit, MAIN)
     except subprocess.CalledProcessError:
         raise SystemExit(f"{tag} is not on main") from None
     setup = git("show", f"{commit}:setup.py").decode()
-    if f'version="{version}"' not in setup:
+    if f'\n    version="{version}",\n' not in setup:
         raise SystemExit(f"setup.py in {tag} has another version")
     return commit
 
@@ -183,7 +220,8 @@ def prepare(version: str, min_version: str) -> dict:
     archive = git("archive", "--format=tar", commit)
     lock = git("show", f"{commit}:{LOCK}")
     print(f"{version} is {commit}")
-    wheel = find_wheel(version, source_files(archive))
+    setup = git("show", f"{commit}:setup.py").decode()
+    wheel = find_wheel(version, source_files(archive), setup)
     print("the wheel on PyPI has exactly the code in the tag")
     url = f"https://raw.githubusercontent.com/{REPO}/{commit}/{LOCK}"
     if download(url) != lock:
@@ -247,9 +285,10 @@ def main(argv: list[str] | None = None) -> None:
     if not args.key.is_file():
         parser.error(f"there is no key at {args.key}")
 
-    git("fetch", "--quiet", "origin", "main")
+    git("fetch", "--quiet", "origin", f"+refs/heads/main:{MAIN}")
+    check_clean()
     current = published()
-    serial = current["serial"] + 1 if current else 1
+    serial = highest_serial() + 1
     if args.withdraw:
         if not current:
             raise SystemExit("nothing was released yet")
@@ -266,7 +305,7 @@ def main(argv: list[str] | None = None) -> None:
     sign(release, serial, args.key)
     print(f"\nSigned {release['version']} as number {serial}.")
     print("Merge it within six hours, because nodes count from now:")
-    print(f"  git switch -c node-release-{serial} origin/main")
+    print(f"  git switch -c node-release-{serial}")
     print(f"  git add {MANIFEST} {MANIFEST}.sig")
     print(f"  git commit -m '{what}' && git push -u origin HEAD")
 

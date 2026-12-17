@@ -7,8 +7,9 @@ The signature has to be good. When the file changed, its number has to be
 higher than on the base branch and it has to be signed less than six hours ago,
 because nodes count their waiting time from then.
 
-The keys are read from the base branch when it has any, so a pull request can
-not bring its own.
+The keys are read from the base branch, so a pull request can not bring its own.
+It could still change this check, so look at what else it changes. Nodes check
+the signature themselves, with the keys they already have.
 """
 
 from __future__ import annotations
@@ -34,19 +35,21 @@ def check(base: str) -> str:
     path = ROOT / MANIFEST
     signature_path = path.with_name("node.json.sig")
     old = at(base, MANIFEST)
+    if path.is_symlink() or signature_path.is_symlink():
+        raise updater.UpdateError("node.json and node.json.sig can not be links")
     if not path.exists():
         if old is not None:
             raise updater.UpdateError(
                 "node.json can not be removed. Use sign_node_release.py --withdraw"
             )
+        if signature_path.exists():
+            raise updater.UpdateError("node.json is missing")
         return "there is no signed release yet"
     data = path.read_bytes()
     if not signature_path.exists():
         raise updater.UpdateError("node.json.sig is missing")
 
     keys = at(base, str(KEYS.relative_to(ROOT))) or b""
-    if b"\ndnsmesh-release " not in b"\n" + keys:
-        keys = KEYS.read_bytes()
     with tempfile.NamedTemporaryFile() as trusted:
         trusted.write(keys)
         trusted.flush()

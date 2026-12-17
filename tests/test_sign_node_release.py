@@ -127,6 +127,31 @@ class TestSigning:
         with pytest.raises(SystemExit, match="no signed release before"):
             repo.sign("--withdraw")
 
+    def test_numbers_are_not_used_twice(self, repo):
+        """Not when one is not merged yet, nor after main went back."""
+        repo.release("0.8.0", "--min-version", "0.7.5")
+        repo.sign("0.8.1")
+        repo.sign("0.8.2")
+        assert repo.manifest()["serial"] == 3
+        repo.merge("0.8.2")
+        repo.git("revert", "--no-edit", "HEAD")
+        repo.git("push", "-q", "origin", "HEAD:main")
+        repo.sign("0.8.3")
+        assert repo.manifest()["serial"] == 4
+
+    def test_keys_that_are_not_on_main(self, repo, tmp_path):
+        repo.key = tmp_path / "other"
+        repo.make_key(repo.key)
+        repo.trust(repo.key)
+        with pytest.raises(SystemExit, match="not the same as on main"):
+            repo.sign("0.8.0", "--min-version", "0.7.5")
+
+    def test_tag_named_like_main(self, repo):
+        repo.git("tag", "origin/main")
+        repo.release("0.8.0", "--min-version", "0.7.5")
+        repo.sign("0.8.1")
+        assert repo.manifest()["serial"] == 2
+
     def test_key_that_nodes_do_not_trust_writes_nothing(self, repo, tmp_path):
         repo.key = tmp_path / "other"
         repo.make_key(repo.key)
@@ -138,11 +163,15 @@ class TestSigning:
 class TestWheel:
     SOURCE = {"dmp/__init__.py": b"1", "dmp/a/b.py": b"2", "dmp/py.typed": b""}
 
+    SETUP = '"dnsmesh = dmp.cli:main",'
+    COMMANDS = b"[console_scripts]\ndnsmesh = dmp.cli:main\n"
+
     def wheel(self, **changes):
         files = {
             "dmp/__init__.py": b"1",
             "dmp/a/b.py": b"2",
             "dnsmesh-0.8.0.dist-info/METADATA": b"",
+            "dnsmesh-0.8.0.dist-info/entry_points.txt": self.COMMANDS,
             **changes,
         }
         out = io.BytesIO()
@@ -153,7 +182,7 @@ class TestWheel:
         return out.getvalue()
 
     def test_same_code(self):
-        signer.check_wheel(self.wheel(), "0.8.0", self.SOURCE)
+        signer.check_wheel(self.wheel(), "0.8.0", self.SOURCE, self.SETUP)
 
     @pytest.mark.parametrize(
         "name, data",
@@ -163,13 +192,27 @@ class TestWheel:
             ("dmp/extra.py", b""),
             ("evil.pth", b"import os"),
             ("other/__init__.py", b""),
+            (
+                "dnsmesh-0.8.0.dist-info/entry_points.txt",
+                COMMANDS + b"pip = dmp.cli:main\n",
+            ),
+            (
+                "dnsmesh-0.8.0.dist-info/entry_points.txt",
+                b"[console_scripts]\ndnsmesh = os:abort\n",
+            ),
+            (
+                "dnsmesh-0.8.0.dist-info/entry_points.txt",
+                b"[gui_scripts]\ndnsmesh = dmp.cli:main\n",
+            ),
             ("dnsmesh-0.8.0.data/scripts/x", b""),
             ("dnsmesh-0.8.0.dist-info/../x.pth", b""),
         ],
     )
     def test_anything_else_is_refused(self, name, data):
         with pytest.raises(SystemExit):
-            signer.check_wheel(self.wheel(**{name: data}), "0.8.0", self.SOURCE)
+            signer.check_wheel(
+                self.wheel(**{name: data}), "0.8.0", self.SOURCE, self.SETUP
+            )
 
 
 class TestPullRequestCheck:
@@ -214,12 +257,33 @@ class TestPullRequestCheck:
         with pytest.raises(UpdateError, match="serial 1 is not higher"):
             self.check()
 
-    def test_pull_request_cannot_bring_its_own_key(self, repo, tmp_path):
+    def test_pull_request_cannot_bring_its_own_key(self, repo, tmp_path, monkeypatch):
         repo.key = tmp_path / "other"
         repo.make_key(repo.key)
         repo.trust(repo.key)
+        monkeypatch.setattr(signer, "check_clean", lambda: None)
         repo.sign("0.8.0", "--min-version", "0.7.5")
         with pytest.raises(UpdateError, match="not signed by a key"):
+            self.check()
+
+    def test_first_key_has_to_be_merged_before_it_counts(self, repo, monkeypatch):
+        repo.keys.write_text("# no keys yet\n")
+        repo.merge("no keys")
+        repo.trust(repo.key)
+        monkeypatch.setattr(signer, "check_clean", lambda: None)
+        repo.sign("0.8.0", "--min-version", "0.7.5")
+        with pytest.raises(UpdateError, match="not signed by a key"):
+            self.check()
+
+    def test_half_a_release(self, repo):
+        repo.sign("0.8.0", "--min-version", "0.7.5")
+        data = repo.path.read_bytes()
+        repo.path.unlink()
+        with pytest.raises(UpdateError, match="node.json is missing"):
+            self.check()
+        (repo.root / "elsewhere").write_bytes(data)
+        repo.path.symlink_to(repo.root / "elsewhere")
+        with pytest.raises(UpdateError, match="links"):
             self.check()
 
     def test_cannot_be_deleted(self, repo):
@@ -237,7 +301,7 @@ class TestVersions:
         return versions.problem(zone, running, release, self.NOW)
 
     @pytest.mark.parametrize(
-        "zone, limit", [("dmp.dnsmesh.pro", 6), ("dmp.dnsmesh.io", 36)]
+        "zone, limit", [("dmp.dnsmesh.pro", 8), ("dmp.dnsmesh.io", 36)]
     )
     def test_says_so_when_a_node_is_late(self, zone, limit):
         assert self.problem(zone, "0.8.0", limit - 1) is None

@@ -8,7 +8,7 @@ nav_order: 12
 # Node auto-update
 
 {: .note }
-**Draft.** Nothing here is built yet.
+**Draft.** No release is signed yet, so this is not in use.
 
 ## Why
 
@@ -95,7 +95,7 @@ is lost or stolen. Taking a stolen key off a node needs a login.
 1. Bump the version and merge, as today.
 2. Push the `sdk-v` and `image-v` tags, as today. CI publishes the wheel and an
    image.
-3. Run `scripts/release/sign_node_release.py 0.8.0` on the maintainer's
+3. Run `scripts/release/sign_node_release.py 0.8.0 --min-version 0.7.5` on the maintainer's
    computer. It checks that the wheel on PyPI has exactly the code in the git
    tag and nothing else. It builds the image there from the tag, pushes it as
    `:0.8.0-node` for amd64 and arm64, and uses that digest, not the one from CI.
@@ -182,8 +182,8 @@ refuse it.
 
 Nodes already publish the version they run in their signed heartbeat record. A
 scheduled workflow reads it for `dnsmesh.io`, `dnsmesh.de` and `dnsmesh.pro`,
-and opens an issue when the first node is still behind six hours after `issued`,
-when another is behind after 36 hours, or when one does not answer. Six hours
+and opens an issue when the first node is still behind eight hours after `issued`,
+when another is behind after 36 hours, or when one does not answer. Eight hours
 leaves most of the day to withdraw the release. It uses the existing
 `report-ci-failure` action. Other operators see nothing from this; heartbeats
 are off unless they turned them on.
