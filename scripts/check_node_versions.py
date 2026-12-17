@@ -7,6 +7,7 @@ does not answer counts as a failure, because then nobody knows.
 
 from __future__ import annotations
 
+import re
 import sys
 import time
 from pathlib import Path
@@ -37,7 +38,9 @@ def running_version(zone: str) -> str | None:
             print(f"{zone}: {type(exc).__name__}")
             continue
         records = (
-            HeartbeatRecord.parse_and_verify(b"".join(r.strings).decode("ascii", "replace"))
+            HeartbeatRecord.parse_and_verify(
+                b"".join(r.strings).decode("ascii", "replace")
+            )
             for r in answer
         )
         good = [r for r in records if r is not None]
@@ -47,12 +50,12 @@ def running_version(zone: str) -> str | None:
     return None
 
 
-def problem(zone: str, running: str | None, release: dict | None, now: float):
+def problem(zone: str, running: str | None, release: dict, now: float):
     """What is wrong with a node, or None."""
     if running is None:
         return f"{zone} does not say which version it runs"
-    if release is None:
-        return None
+    if not re.fullmatch(r"\d+\.\d+\.\d+", running):
+        return f"{zone} runs {running!r}, which is not a release"
     hours = (now - release["issued_at"]) / 3600
     if hours <= NODES[zone]:
         return None

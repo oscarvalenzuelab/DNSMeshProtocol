@@ -1,0 +1,53 @@
+name: node versions
+
+# Opens an issue when one of our nodes did not install a signed release in
+# time, or does not say which version it runs. See docs/design/node-auto-update.md.
+
+on:
+  schedule:
+    - cron: "23 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  versions:
+    name: our nodes run the signed release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-node.lock
+
+      - name: Install
+        run: |
+          pip install --only-binary :all: --require-hashes -r requirements-node.lock
+          pip install --no-deps .
+
+      - name: Compare
+        run: python scripts/check_node_versions.py
+
+  report:
+    name: report an unattended failure
+    needs: [versions]
+    if: >-
+      always() &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/report-ci-failure
+        with:
+          needs: ${{ toJSON(needs) }}
+          workflow: ${{ github.workflow }}
+          workflow-ref: ${{ github.workflow_ref }}
+          token: ${{ secrets.GITHUB_TOKEN }}

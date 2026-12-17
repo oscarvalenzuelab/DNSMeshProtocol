@@ -121,6 +121,20 @@ jobs:
       - name: Update a real node through good and bad releases
         run: sudo /usr/bin/python3 tests/auto_update_e2e.py ${{ matrix.kind }}
 
+  node-release:
+    name: signed node release
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check the signature, the number and the time of node.json
+        env:
+          BASE: origin/${{ github.base_ref }}
+        run: python3 scripts/check_node_release.py "$BASE"
+
   docker:
     name: docker build + integration
     runs-on: ubuntu-latest
