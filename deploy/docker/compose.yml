@@ -20,7 +20,7 @@
 
 services:
   dnsmesh-node:
-    image: ovalenzuela/dnsmesh-node:${DMP_IMAGE_TAG:-latest}
+    image: ${DMP_IMAGE:-ovalenzuela/dnsmesh-node:${DMP_IMAGE_TAG:-latest}}
     container_name: dnsmesh-node
     restart: unless-stopped
 

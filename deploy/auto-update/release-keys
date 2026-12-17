@@ -1,0 +1,4 @@
+# Keys that may sign a node release, in the format of ssh-keygen's
+# ALLOWED SIGNERS. A node gets a copy of this file when setup.sh runs, and
+# never again. Lines look like this:
+# dnsmesh-release namespaces="dnsmesh-node-release" ssh-ed25519 AAAA...

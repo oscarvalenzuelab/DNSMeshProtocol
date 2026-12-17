@@ -59,6 +59,13 @@ docker compose version >/dev/null 2>&1 \
 [[ -f "$INSTALL_DIR/compose.yml" ]] || die "$INSTALL_DIR/compose.yml missing"
 ok "found existing Docker install at $INSTALL_DIR"
 
+# A node that updates itself keeps its own copy of what it runs. Upgrading
+# around that would spoil the version it goes back to.
+if systemctl is-enabled --quiet dnsmesh-node-update.timer 2>/dev/null; then
+    step "This node updates itself, so that does the work"
+    exec /usr/local/sbin/dnsmesh-node-update --config "$INSTALL_DIR/update.conf" --now
+fi
+
 cd "$INSTALL_DIR"
 
 # Capture current image digest so we can report what changed.

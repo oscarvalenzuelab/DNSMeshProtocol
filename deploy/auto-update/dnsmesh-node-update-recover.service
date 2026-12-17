@@ -1,0 +1,13 @@
+[Unit]
+Description=Go back after a dnsmesh-node update was cut off
+After=network-online.target docker.service
+Wants=network-online.target
+ConditionPathExists=/var/lib/dnsmesh-update/in-progress.json
+
+[Service]
+Type=oneshot
+# setup.sh fills in the path.
+ExecStart=/usr/local/sbin/dnsmesh-node-update --config @CONFIG@
+
+[Install]
+WantedBy=multi-user.target
