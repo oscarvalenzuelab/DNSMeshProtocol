@@ -40,8 +40,10 @@ FAULTS = {
     "0.9.1": "",
     "0.9.2": "raise SystemExit('broken on purpose')\n",
     "0.9.3": (
-        "import os, signal, threading\n"
-        "threading.Timer(15, os.kill, (os.getpid(), signal.SIGSTOP)).start()\n"
+        # Hangs every thread: this match never ends and never lets go of the
+        # interpreter. Process 1 in a container ignores a SIGSTOP to itself.
+        "import re, threading\n"
+        "threading.Timer(15, re.match, ('(a+)+$', 'a' * 99 + 'b')).start()\n"
     ),
     "0.9.4": (
         "import os, sqlite3\n"
@@ -73,6 +75,7 @@ def sh(*args, ok=(0,), **kwargs):
 def build_wheels():
     tools = WORK / "tools"
     venv.create(tools, with_pip=True)
+    sh(tools / "bin/pip", "install", "-q", "setuptools", "wheel")
     for version, fault in FAULTS.items():
         tree = WORK / "src" / version
         tree.mkdir(parents=True)
