@@ -1095,8 +1095,10 @@ def _serialize_response(
         # than dropping the connection. SERVFAIL surfaces the
         # problem to the operator's logs / metrics; a silent close
         # would just look like a network glitch to the requester.
+        # The limit has to be named: without one, dnspython takes the
+        # UDP buffer size from the query's EDNS record, if it has one.
         try:
-            return response.to_wire()
+            return response.to_wire(max_size=65535)
         except dns.exception.TooBig:
             log.exception(
                 "TCP response for %s exceeds 65535 bytes; returning SERVFAIL. "
@@ -1105,7 +1107,7 @@ def _serialize_response(
             )
             servfail = dns.message.make_response(query)
             servfail.set_rcode(dns.rcode.SERVFAIL)
-            return servfail.to_wire()
+            return servfail.to_wire(max_size=65535)
 
     # UDP. EDNS0 advertised buffer size, with sensible fallbacks.
     udp_size = getattr(query, "payload", None)

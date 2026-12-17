@@ -24,6 +24,13 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
   transient outage at the seed host cannot orphan running nodes.
   Closes #79.
 
+### Fixed
+
+- Answers over TCP are no longer held to the UDP buffer size that a
+  resolver names in its query (often 1232 bytes). Bigger ones came
+  back as SERVFAIL, so prekeys could not be read through such a
+  resolver and senders fell back to the long-term key. Closes #219.
+
 ### Security
 
 - Public-seed fetcher now refuses HTTP redirects. The SSRF screen
