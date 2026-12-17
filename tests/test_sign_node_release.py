@@ -151,6 +151,18 @@ class TestSigning:
         repo.sign("0.8.2")
         assert repo.manifest()["serial"] == 3
 
+    def test_branch_that_is_not_signed_has_no_say(self, repo):
+        repo.release("0.8.0", "--min-version", "0.7.5")
+        repo.git("switch", "-q", "-c", "somebody")
+        fake = {**repo.manifest(), "serial": 10**9, "min_version": "9.9.9"}
+        repo.path.write_text(json.dumps(fake))
+        repo.git("commit", "-q", "-a", "-m", "fake")
+        repo.git("push", "-q", "origin", "HEAD")
+        repo.git("switch", "-q", "main")
+        repo.sign("0.8.1")
+        assert repo.manifest()["serial"] == 2
+        assert repo.manifest()["min_version"] == "0.7.5"
+
     def test_only_on_the_newest_main(self, repo):
         repo.git("switch", "-q", "-c", "other")
         repo.git("commit", "-q", "--allow-empty", "-m", "other")

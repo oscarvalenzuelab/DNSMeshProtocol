@@ -109,19 +109,33 @@ def check_clean() -> None:
         raise SystemExit(f"not the same as on main: {', '.join(changed)}")
 
 
-def every_release() -> list[dict]:
-    """Also the ones that were signed and never merged, on any branch."""
-    commits = git("log", "--all", "--reflog", "--format=%H", "--", MANIFEST)
-    found = [released(commit) for commit in commits.decode().split()]
+def commits_with_release(*where: str) -> list[str]:
+    return git("log", "--format=%H", *where, "--", MANIFEST).decode().split()
+
+
+def merged_releases() -> list[dict]:
+    return [found for c in commits_with_release(MAIN) if (found := released(c))]
+
+
+def highest_serial() -> int:
+    """Also counts releases that were signed and never merged, on any branch.
+
+    Anybody who can push a branch can put a number there, so those only count
+    with a good signature.
+    """
+    serials = [release["serial"] for release in merged_releases()]
+    for commit in commits_with_release("--all", "--reflog"):
+        found = released(commit)
+        if found and found["serial"] not in serials and is_signed(commit):
+            serials.append(found["serial"])
     if (ROOT / MANIFEST).exists():
-        found.append(json.loads((ROOT / MANIFEST).read_text()))
-    return [release for release in found if release]
+        serials.append(json.loads((ROOT / MANIFEST).read_text())["serial"])
+    return max([0, *serials])
 
 
 def release_before(current: dict) -> dict:
     """The newest earlier release of a lower version."""
-    commits = git("log", "--format=%H", MAIN, "--", MANIFEST)
-    for commit in commits.decode().split():
+    for commit in commits_with_release(MAIN):
         found = released(commit)
         lower = found and updater.version_key(found["version"]) < updater.version_key(
             current["version"]
@@ -303,8 +317,7 @@ def main(argv: list[str] | None = None) -> None:
     git("fetch", "--quiet", "origin", "+refs/heads/*:refs/remotes/origin/*")
     check_clean()
     current = released(MAIN)
-    earlier = every_release()
-    serial = max([0, *(release["serial"] for release in earlier)]) + 1
+    serial = highest_serial() + 1
     if args.withdraw:
         if not current:
             raise SystemExit("nothing was released yet")
@@ -315,7 +328,7 @@ def main(argv: list[str] | None = None) -> None:
             parser.error("the version has to look like 0.8.1")
         # The highest, so a release that was withdrawn still counts.
         min_version = args.min_version or max(
-            (release["min_version"] for release in earlier),
+            (release["min_version"] for release in merged_releases()),
             key=updater.version_key,
             default=None,
         )
