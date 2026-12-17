@@ -566,6 +566,7 @@ class TestGoingBack:
 
         def copy(source, name, target, new_name):
             if new_name.endswith(".restore"):
+                (world.node.data / new_name).write_bytes(b"half")
                 raise OSError(28, "No space left on device")
             return real(source, name, target, new_name)
 
@@ -588,15 +589,18 @@ class TestGoingBack:
         assert world.run() == 1
         assert world.node.running == "0.8.0"
 
-    def test_node_that_stops_right_after_the_last_answer(self, world):
-        real, calls = world.node.process, []
+    def test_node_that_stops_right_after_an_answer(self, world, monkeypatch):
+        real_process, real_http, answered = world.node.process, nu.http_ok, []
+
+        def http_ok(*args):
+            result = real_http(*args)
+            answered.append(world.node.target == "0.8.1")
+            return result
 
         def process():
-            calls.append(1)
-            if world.node.target == "0.8.1" and len(calls) % 2 == 0:
-                return None
-            return real()
+            return None if answered and answered.pop() else real_process()
 
+        monkeypatch.setattr(nu, "http_ok", http_ok)
         world.node.process = process
         assert world.run() == 1
         assert world.state()["failed"] == ["0.8.1"]
