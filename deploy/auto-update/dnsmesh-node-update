@@ -340,6 +340,17 @@ def loopback(host: str | None) -> str:
     return "::1" if host == "::" else host
 
 
+def only_root_can_move(folders: list[Path]) -> list[Path]:
+    """Root works in these, so nobody else may swap a directory above them."""
+    for folder in folders:
+        for parent in folder.parents:
+            info = parent.stat()
+            others_write = info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX
+            if info.st_uid != 0 or others_write:
+                raise UpdateError(f"{parent} must belong to root, because of {folder}")
+    return folders
+
+
 def database_dirs(env: dict[str, str]) -> list[Path]:
     """The directories the node keeps its databases in."""
     paths = {"DMP_DB_PATH": "/var/lib/dmp/dmp.db"}
@@ -441,7 +452,7 @@ class Native:
         )
 
     def data_dirs(self) -> list[Path]:
-        return database_dirs(self.node_env())
+        return only_root_can_move(database_dirs(self.node_env()))
 
     def remove(self, target: str) -> None:
         if Path(target).parent == self.releases:
@@ -544,7 +555,7 @@ class Docker:
             if mount is None:
                 raise UpdateError(f"{folder} is not a volume, so it cannot be copied")
             out.add(mounts[mount] / folder.relative_to(mount))
-        return sorted(out)
+        return only_root_can_move(sorted(out))
 
     def remove(self, target: str) -> None:
         try:
@@ -691,6 +702,15 @@ class Updater:
             "tcp": ask_tcp(dns_host, dns_port, name),
         }
 
+    def probe_patiently(self) -> dict[str, int | None] | None:
+        """One lost answer must not decide what is checked afterwards."""
+        for _ in range(MAX_MISSES - 1):
+            answers = self.probe()
+            if answers and not {None, SERVFAIL} & set(answers.values()):
+                return answers
+            time.sleep(PROBE_EVERY)
+        return self.probe()
+
     @staticmethod
     def good(before: dict[str, int | None], after: dict[str, int | None]) -> bool:
         """Every transport that worked before answers the same, or better."""
@@ -711,7 +731,10 @@ class Updater:
         while True:
             process = self.process()
             answers = self.probe() if process else None
-            for seen in (process, self.process()):
+            after = self.process()
+            if after is None:
+                answers = None  # It answered, and then it was gone.
+            for seen in (process, after):
                 first_process = first_process or seen
                 if seen and seen != first_process:
                     return "the node restarted"
@@ -761,9 +784,15 @@ class Updater:
             names = [name for n, name, _ in journal["saved"] if n == number]
             live, copy = open_dir(folder), open_dir(self.backup / str(number))
             try:
-                for name in names:
-                    unlink_if_there(f".{name}.restore", live)
-                    copy_file(copy, name, live, f".{name}.restore")
+                try:
+                    for name in names:
+                        unlink_if_there(f".{name}.restore", live)
+                        copy_file(copy, name, live, f".{name}.restore")
+                except OSError:
+                    # On a full disk, the journal needs some of this space.
+                    for name in names:
+                        unlink_if_there(f".{name}.restore", live)
+                    raise
                 # A log that is newer than the copy would be applied to it.
                 for name in names:
                     for end in SIDECARS:
@@ -795,7 +824,7 @@ class Updater:
     def install(self, release: dict, state: dict, installed: str) -> int:
         version = release["version"]
         old = self.node.current()
-        before = self.probe()
+        before = self.probe_patiently()
         if before is None or before["udp"] in (None, SERVFAIL):
             raise UpdateError("the node is not healthy now, so it is not updated")
         if before["tcp"] in (None, SERVFAIL):

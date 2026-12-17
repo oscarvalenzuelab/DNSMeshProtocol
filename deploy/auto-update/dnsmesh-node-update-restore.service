@@ -13,3 +13,5 @@ ExecStart=/usr/local/sbin/dnsmesh-node-update --config @CONFIG@ --finish-restore
 
 [Install]
 WantedBy=multi-user.target
+# When this fails, the node waits for the updater to repair it.
+RequiredBy=dnsmesh-node.service

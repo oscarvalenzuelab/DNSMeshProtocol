@@ -380,9 +380,11 @@ def scenarios(node, releases):
     expect("killed updater: next run", "updated from 0.9.1 to 0.9.5" in out, True)
     expect("killed updater: data", marker(node), "precious")
 
-    # Kill it while it goes back. Once for a node with its old databases.
+    # Kill it while it goes back. The service that runs at boot repairs it.
     releases.publish("0.9.6")
     kill_in_phase(node, "back", 0)
+    sh("systemctl", "start", "dnsmesh-node-update-recover.service")
+    expect("boot service is done", (STATE / "in-progress.json").exists(), False)
     out = update(node)
     expect("killed while going back", node.version(), "0.9.5")
     expect("killed while going back: data", marker(node), "precious")

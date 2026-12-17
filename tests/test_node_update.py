@@ -573,6 +573,33 @@ class TestGoingBack:
         with pytest.raises(nu.NodeDown, match="No space left"):
             world.run()
         assert (world.state_dir / "backup/0/dmp.db").exists()
+        assert not list(world.node.data.glob(".*.restore"))
+
+    def test_one_lost_answer_before_does_not_turn_off_a_check(self, world, monkeypatch):
+        real, lost = nu.ask_tcp, []
+
+        def ask(*args):
+            if not lost:
+                return lost.append(1)
+            return real(*args)
+
+        monkeypatch.setattr(nu, "ask_tcp", ask)
+        world.node.codes["0.8.1"] = {"udp": 0, "tcp": None}
+        assert world.run() == 1
+        assert world.node.running == "0.8.0"
+
+    def test_node_that_stops_right_after_the_last_answer(self, world):
+        real, calls = world.node.process, []
+
+        def process():
+            calls.append(1)
+            if world.node.target == "0.8.1" and len(calls) % 2 == 0:
+                return None
+            return real()
+
+        world.node.process = process
+        assert world.run() == 1
+        assert world.state()["failed"] == ["0.8.1"]
 
     def test_one_slow_answer_is_not_a_failure(self, world, monkeypatch):
         slow = iter([False] * 2 + [True] * 1000)
@@ -911,6 +938,11 @@ class TestDatabases:
         with pytest.raises(OSError):
             nu.copy_file(folder, "late.db", folder, "copy.db")
         os.close(folder)
+
+    def test_folder_that_somebody_else_could_swap(self, tmp_path):
+        assert nu.only_root_can_move([Path("/var/lib")])
+        with pytest.raises(nu.UpdateError, match="must belong to root"):
+            nu.only_root_can_move([tmp_path / "data"])
 
     def test_incomplete_copy_changes_nothing(self, world):
         updater, journal = self.saved(world)
