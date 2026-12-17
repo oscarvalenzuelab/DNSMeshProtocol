@@ -1,0 +1,11 @@
+[Unit]
+Description=Look for a new dnsmesh-node release every hour
+
+[Timer]
+OnCalendar=hourly
+# Spread the nodes over the hour, and keep each one at its own minute.
+RandomizedDelaySec=55min
+FixedRandomDelay=true
+
+[Install]
+WantedBy=timers.target

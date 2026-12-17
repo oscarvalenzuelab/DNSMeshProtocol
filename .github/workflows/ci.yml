@@ -100,6 +100,27 @@ jobs:
         # two lists in sync would not.
         run: python scripts/check_failure_reporting.py
 
+  auto-update:
+    name: node auto-update (${{ matrix.kind }}, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { kind: native, os: ubuntu-22.04 }
+          - { kind: native, os: ubuntu-24.04 }
+          - { kind: docker, os: ubuntu-24.04 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install python3-venv
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq python3-venv
+
+      # The system Python, as on a real node, so no setup-python here.
+      - name: Update a real node through good and bad releases
+        run: sudo /usr/bin/python3 tests/auto_update_e2e.py ${{ matrix.kind }}
+
   docker:
     name: docker build + integration
     runs-on: ubuntu-latest

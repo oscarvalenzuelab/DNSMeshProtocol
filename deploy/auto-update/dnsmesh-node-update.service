@@ -1,0 +1,10 @@
+[Unit]
+Description=Update dnsmesh-node from a signed release
+Documentation=https://github.com/oscarvalenzuelab/DNSMeshProtocol/blob/main/docs/design/node-auto-update.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# setup.sh fills in the path.
+ExecStart=/usr/local/sbin/dnsmesh-node-update --config @CONFIG@
