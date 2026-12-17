@@ -1099,7 +1099,7 @@ class TestDMPDnsServerTCP:
 
     @pytest.mark.parametrize("payload", [512, 1232, 4096])
     def test_tcp_ignores_the_udp_size_of_the_query(self, payload):
-        """Resolvers name their UDP buffer in every query, also over
+        """Resolvers name their UDP buffer in EDNS queries, also over
         TCP. It says nothing about what they accept over TCP."""
         store = InMemoryDNSStore()
         for i in range(40):
@@ -1119,20 +1119,32 @@ class TestDMPDnsServerTCP:
         assert len(response.answer[0]) == 40
 
     def test_tcp_answer_past_the_tcp_limit_is_servfail(self):
-        """Nothing above 65535 bytes fits in a TCP answer."""
+        """Nothing above 65535 bytes fits in a TCP answer. The second
+        query is so long that even the SERVFAIL is above its UDP size."""
+        long_name = ".".join(["y" * 60] * 3 + ["mesh.test"])
+        key_name = dns.name.from_text(".".join(["k" * 60] * 3 + ["mesh.test"]))
+        keyring = {key_name: dns.tsig.Key(key_name, b"k" * 32, "hmac-sha256.")}
         store = InMemoryDNSStore()
         for i in range(250):
-            store.publish_txt_record("big.mesh.test", "X" * 300 + f"-{i:03d}")
+            store.publish_txt_record(long_name, "X" * 300 + f"-{i:03d}")
 
         port = _free_port()
-        with DMPDnsServer(store, host="127.0.0.1", port=port):
+        with DMPDnsServer(
+            store, host="127.0.0.1", port=port, writer=store, tsig_keyring=keyring
+        ):
             request = dns.message.make_query(
-                "big.mesh.test", dns.rdatatype.TXT, use_edns=0, payload=1232
+                long_name, dns.rdatatype.TXT, use_edns=0, payload=65535
             )
-            response = dns.query.tcp(request, "127.0.0.1", port=port, timeout=2.0)
+            plain = dns.query.tcp(request, "127.0.0.1", port=port, timeout=2.0)
+            request = dns.message.make_query(
+                long_name, dns.rdatatype.TXT, use_edns=0, payload=512
+            )
+            request.use_tsig(keyring, keyname=key_name)
+            signed = dns.query.tcp(request, "127.0.0.1", port=port, timeout=2.0)
 
-        assert response.rcode() == dns.rcode.SERVFAIL
-        assert response.answer == []
+        for response in (plain, signed):
+            assert response.rcode() == dns.rcode.SERVFAIL
+            assert response.answer == []
 
     def test_tcp_can_be_disabled(self):
         """``tcp_enabled=False`` skips the TCP listener — UDP keeps
