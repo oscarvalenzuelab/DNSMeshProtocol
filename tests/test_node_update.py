@@ -508,6 +508,40 @@ class TestPowerCut:
         assert node.values() == ["from before"]
         assert not world.in_progress()
 
+    @pytest.mark.parametrize("step", [2, 3, 4])
+    def test_updater_is_killed_but_the_machine_keeps_running(self, world, step):
+        """Nothing starts the node again here, so the next run has to."""
+        world.node.cut_after = step
+        with pytest.raises(PowerCut):
+            world.run()
+        world.node.cut_after = None
+        # There is nothing new any more, so this is only about the repair.
+        world.publish(serial=6, version="0.8.0")
+        world.run()
+        assert world.node.running == "0.8.0"
+        assert world.node.process() is not None
+
+    def test_cut_while_the_database_is_put_back(self, world, monkeypatch):
+        """An old version would happily start on a half restored database."""
+        world.node.faults["0.8.1"] = BREAKS_DATABASE
+
+        def restore_half(updater, folders):
+            conn = sqlite3.connect(world.node.data / "dmp.db")
+            conn.execute("PRAGMA user_version = 0")
+            conn.commit()
+            conn.close()
+            raise PowerCut
+
+        with monkeypatch.context() as patch:
+            patch.setattr(nu.Updater, "restore_data", restore_half)
+            with pytest.raises(PowerCut):
+                world.run()
+        world.node.start()
+        assert world.node.values() == []
+        world.run()
+        assert world.node.running == "0.8.0"
+        assert world.node.values() == ["from before"]
+
     def test_every_step_is_covered(self, world):
         """The test above has to grow when an update gets more steps."""
         world.node.faults["0.8.1"] = BREAKS_DATABASE
