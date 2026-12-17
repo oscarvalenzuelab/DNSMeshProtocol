@@ -2,3 +2,4 @@
 # ALLOWED SIGNERS. A node gets a copy of this file when somebody runs setup.sh
 # there. An update never changes it. Lines look like this:
 # dnsmesh-release namespaces="dnsmesh-node-release" ssh-ed25519 AAAA...
+dnsmesh-release namespaces="dnsmesh-node-release" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBa+ubfnlfaglzTq+Xp/9a6RSF3w/hpoE9bBRGwbLMKE

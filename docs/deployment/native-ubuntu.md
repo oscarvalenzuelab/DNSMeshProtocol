@@ -153,6 +153,9 @@ INFO dmp.server.node: discovery: heartbeat disabled (this node is private). Set 
 
 ### Upgrade
 
+If the node [updates itself]({{ site.baseurl }}/deployment/auto-update), it does
+this alone. Otherwise:
+
 ```bash
 sudo /opt/dnsmesh/venv/bin/pip install -U dnsmesh
 sudo systemctl restart dnsmesh-node

@@ -157,6 +157,8 @@ docker run --rm -v dnsmesh-data:/data:ro -v "$(pwd):/out" alpine \
 
 ## Upgrading
 
+A node can also [update itself]({{ site.baseurl }}/deployment/auto-update).
+
 The quickstart refuses to overwrite an existing `/opt/dnsmesh`. To
 upgrade in place:
 

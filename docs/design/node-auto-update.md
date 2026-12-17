@@ -8,7 +8,7 @@ nav_order: 12
 # Node auto-update
 
 {: .note }
-**Draft.** Nothing here is built yet.
+**Draft.** No release is signed yet, so this is not in use.
 
 ## Why
 
@@ -95,12 +95,12 @@ is lost or stolen. Taking a stolen key off a node needs a login.
 1. Bump the version and merge, as today.
 2. Push the `sdk-v` and `image-v` tags, as today. CI publishes the wheel and an
    image.
-3. Run `scripts/release/sign-node-release.sh 0.8.0` on the maintainer's
-   computer. It builds the wheel and the image there from the git tag. Every
-   file in its wheel has to be the same as in the one on PyPI. It pushes its own
-   image as `:0.8.0-node`, for amd64 and arm64, and uses that digest, not the one
-   from CI. Then it writes `node.json` and signs it. The key has a passphrase,
-   so a person has to be there.
+3. Run `scripts/release/sign_node_release.py 0.8.0 --min-version 0.7.5` on the maintainer's
+   computer. It checks that the wheel on PyPI has exactly the code in the git
+   tag and nothing else. It builds the image there from the tag, pushes it as
+   `:0.8.0-node` for amd64 and arm64, and uses that digest, not the one from CI.
+   Then it writes `node.json` and signs it. The key has a passphrase, so a person
+   has to be there.
 4. Merge the two files. That is the moment nodes start to see it.
 
 Building the image there is what makes a break-in at GitHub or Docker Hub not
@@ -145,16 +145,23 @@ its own. No answer or `SERVFAIL` is never healthy. If the node is already
 unhealthy before the switch, the update does not start.
 
 **Going back** switches to the old version with the database as it is now. If
-the old version does not get healthy with it, the copy from step 4 is put back.
-That loses what was published in those minutes, so it is the second choice. The
-version is then noted as failed on this node and not tried again. A newer one is.
+the old version starts but does not get healthy with it, the copy from step 4 is
+put back. That loses what was published in those minutes, so it is the second
+choice. It happens at most once, and never to a node that works. The version is
+then noted as failed on this node and not tried again. A newer one is.
+
+If the old version does not work either, a person has to look. From then on the
+updater only tries to start the node, and leaves its data alone.
 
 Older code has to refuse a database it does not understand, or it could damage
 it without anybody noticing. The token, TSIG and heartbeat databases have such a
 version check. `dmp.db` does not, so 0.8.0 adds it.
 
-**If the power goes out in the middle,** a file written before step 4 says what
-was going on. The next run sees it and goes back first.
+**If the power goes out in the middle,** a file written before every step says
+how far it got. The next run, also at boot, continues from there. A new version
+that is running gets its two minutes again and stays if it is healthy. After two
+cuts it goes back. If the databases were just being put back, that is finished
+at boot before the node starts, so it never runs on half of its data.
 
 ## Settings
 
@@ -167,7 +174,7 @@ was going on. The next run sees it and goes back first.
 
 One node is set to 0 hours and goes first. `dnsmesh.pro` is a good one, because
 few people use it. The rest follow a day later. To stop a bad release in that
-day, run `sign-node-release.sh --withdraw`. It signs the previous release again
+day, run `sign_node_release.py --withdraw`. It signs the previous release again
 with a higher `serial`, and nodes that did not install the bad one yet then
 refuse it.
 
@@ -175,8 +182,8 @@ refuse it.
 
 Nodes already publish the version they run in their signed heartbeat record. A
 scheduled workflow reads it for `dnsmesh.io`, `dnsmesh.de` and `dnsmesh.pro`,
-and opens an issue when the first node is still behind six hours after `issued`,
-when another is behind after 36 hours, or when one does not answer. Six hours
+and opens an issue when the first node is still behind eight hours after `issued`,
+when another is behind after 36 hours, or when one does not answer. Eight hours
 leaves most of the day to withdraw the release. It uses the existing
 `report-ci-failure` action. Other operators see nothing from this; heartbeats
 are off unless they turned them on.
