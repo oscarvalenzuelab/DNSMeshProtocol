@@ -4,6 +4,8 @@ import importlib
 import sys
 from pathlib import Path
 
+import pytest
+
 SCRIPTS = Path(__file__).parent.parent / "scripts"
 sys.path[:0] = [str(SCRIPTS)]
 fetch = importlib.import_module("fetch_release_assets")
@@ -33,6 +35,20 @@ REAL_ASSETS = [  # v0.1.0-alpha.14, verbatim
      "browser_download_url": "https://example.test/dmg-x64"},
 ]
 
+SBOM = {"name": "sbom.spdx.json", "size": 1024,
+        "browser_download_url": "https://example.test/sbom"}
+
+
+def _is_arm(asset):
+    return "aarch64" in asset["name"] or "arm64" in asset["name"]
+
+
+# A guard only bites when the wrong candidate comes first, so every guard
+# test runs over both orders: the natural one and one with ARM assets first.
+ARM_FIRST = ([a for a in REAL_ASSETS if _is_arm(a)]
+             + [a for a in REAL_ASSETS if not _is_arm(a)])
+ORDERS = [REAL_ASSETS, ARM_FIRST]
+
 
 def test_classifies_every_offered_platform():
     out = classify_assets(REAL_ASSETS)
@@ -56,10 +72,11 @@ def test_missing_platform_is_omitted_not_dead():
     assert "macos-arm64" in ids
 
 
-def test_unknown_asset_is_ignored_without_raising():
-    sbom = {"name": "sbom.spdx.json", "size": 1024,
-            "browser_download_url": "https://example.test/sbom"}
-    with_sbom = classify_assets(REAL_ASSETS + [sbom])
+@pytest.mark.parametrize("sbom_first", [True, False])
+def test_unknown_asset_is_ignored_without_raising(sbom_first):
+    # A glob loosened to "*" would claim the sbom if it came first.
+    assets = [SBOM] + REAL_ASSETS if sbom_first else REAL_ASSETS + [SBOM]
+    with_sbom = classify_assets(assets)
     assert with_sbom == classify_assets(REAL_ASSETS)
     assert "sbom.spdx.json" not in [e["filename"] for e in with_sbom]
 
@@ -86,8 +103,9 @@ def test_payload_records_the_version_it_used():
     assert len(payload["platforms"]) == 7
 
 
-def test_each_entry_points_at_its_own_asset():
-    out = {e["id"]: e for e in classify_assets(REAL_ASSETS)}
+@pytest.mark.parametrize("assets", ORDERS, ids=["natural", "arm-first"])
+def test_each_entry_points_at_its_own_asset(assets):
+    out = {e["id"]: e for e in classify_assets(assets)}
     assert out["macos-arm64"]["filename"] == "DNSMesh_0.1.0-alpha.14_aarch64.dmg"
     assert out["macos-arm64"]["url"] == "https://example.test/dmg-arm"
     assert out["macos-x64"]["filename"] == "DNSMesh_0.1.0-alpha.14_x64.dmg"
@@ -104,14 +122,15 @@ def test_each_entry_points_at_its_own_asset():
     assert out["android"]["url"] == "https://example.test/apk"
 
 
-def test_arm_linux_assets_are_never_offered():
+@pytest.mark.parametrize("assets", ORDERS, ids=["natural", "arm-first"])
+def test_arm_linux_assets_are_never_offered(assets):
     # The ARM builds are listed in REAL_ASSETS and must stay off the page.
     arm_urls = {
         "https://example.test/rpm-arm",
         "https://example.test/appimage-arm",
         "https://example.test/deb-arm",
     }
-    out = classify_assets(REAL_ASSETS)
+    out = classify_assets(assets)
     offered = {e["url"] for e in out}
     assert offered.isdisjoint(arm_urls)
     for e in out:
