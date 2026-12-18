@@ -13,30 +13,63 @@ classify_assets = fetch.classify_assets
 build_payload = fetch.build_payload
 
 REAL_ASSETS = [  # v0.1.0-alpha.14, verbatim
-    {"name": "app-universal-release-debug-signed.apk", "size": 114819072,
-     "browser_download_url": "https://example.test/apk"},
-    {"name": "DNSMesh-0.1.0-alpha.14-1.aarch64.rpm", "size": 11534336,
-     "browser_download_url": "https://example.test/rpm-arm"},
-    {"name": "DNSMesh-0.1.0-alpha.14-1.x86_64.rpm", "size": 11534336,
-     "browser_download_url": "https://example.test/rpm-x86"},
-    {"name": "DNSMesh_0.1.0-alpha.14_aarch64.AppImage", "size": 87031808,
-     "browser_download_url": "https://example.test/appimage-arm"},
-    {"name": "DNSMesh_0.1.0-alpha.14_aarch64.dmg", "size": 12582912,
-     "browser_download_url": "https://example.test/dmg-arm"},
-    {"name": "DNSMesh_0.1.0-alpha.14_amd64.AppImage", "size": 89128960,
-     "browser_download_url": "https://example.test/appimage-amd"},
-    {"name": "DNSMesh_0.1.0-alpha.14_amd64.deb", "size": 11534336,
-     "browser_download_url": "https://example.test/deb-amd"},
-    {"name": "DNSMesh_0.1.0-alpha.14_arm64.deb", "size": 11534336,
-     "browser_download_url": "https://example.test/deb-arm"},
-    {"name": "DNSMesh_0.1.0-alpha.14_x64-setup.exe", "size": 6291456,
-     "browser_download_url": "https://example.test/exe"},
-    {"name": "DNSMesh_0.1.0-alpha.14_x64.dmg", "size": 12582912,
-     "browser_download_url": "https://example.test/dmg-x64"},
+    {
+        "name": "app-universal-release-debug-signed.apk",
+        "size": 114819072,
+        "browser_download_url": "https://example.test/apk",
+    },
+    {
+        "name": "DNSMesh-0.1.0-alpha.14-1.aarch64.rpm",
+        "size": 11534336,
+        "browser_download_url": "https://example.test/rpm-arm",
+    },
+    {
+        "name": "DNSMesh-0.1.0-alpha.14-1.x86_64.rpm",
+        "size": 11534336,
+        "browser_download_url": "https://example.test/rpm-x86",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_aarch64.AppImage",
+        "size": 87031808,
+        "browser_download_url": "https://example.test/appimage-arm",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_aarch64.dmg",
+        "size": 12582912,
+        "browser_download_url": "https://example.test/dmg-arm",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_amd64.AppImage",
+        "size": 89128960,
+        "browser_download_url": "https://example.test/appimage-amd",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_amd64.deb",
+        "size": 11534336,
+        "browser_download_url": "https://example.test/deb-amd",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_arm64.deb",
+        "size": 11534336,
+        "browser_download_url": "https://example.test/deb-arm",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_x64-setup.exe",
+        "size": 6291456,
+        "browser_download_url": "https://example.test/exe",
+    },
+    {
+        "name": "DNSMesh_0.1.0-alpha.14_x64.dmg",
+        "size": 12582912,
+        "browser_download_url": "https://example.test/dmg-x64",
+    },
 ]
 
-SBOM = {"name": "sbom.spdx.json", "size": 1024,
-        "browser_download_url": "https://example.test/sbom"}
+SBOM = {
+    "name": "sbom.spdx.json",
+    "size": 1024,
+    "browser_download_url": "https://example.test/sbom",
+}
 
 
 def _is_arm(asset):
@@ -45,17 +78,22 @@ def _is_arm(asset):
 
 # A guard only bites when the wrong candidate comes first, so every guard
 # test runs over both orders: the natural one and one with ARM assets first.
-ARM_FIRST = ([a for a in REAL_ASSETS if _is_arm(a)]
-             + [a for a in REAL_ASSETS if not _is_arm(a)])
+ARM_FIRST = [a for a in REAL_ASSETS if _is_arm(a)] + [
+    a for a in REAL_ASSETS if not _is_arm(a)
+]
 ORDERS = [REAL_ASSETS, ARM_FIRST]
 
 
 def test_classifies_every_offered_platform():
     out = classify_assets(REAL_ASSETS)
     assert [e["id"] for e in out] == [
-        "macos-arm64", "macos-x64", "windows-x64",
-        "linux-deb-amd64", "linux-rpm-x86_64",
-        "linux-appimage-amd64", "android",
+        "macos-arm64",
+        "macos-x64",
+        "windows-x64",
+        "linux-deb-amd64",
+        "linux-rpm-x86_64",
+        "linux-appimage-amd64",
+        "android",
     ]
 
 
@@ -92,12 +130,14 @@ def test_size_is_whole_megabytes():
 
 
 def test_payload_records_the_version_it_used():
-    payload = build_payload({
-        "tag_name": "v0.1.0-alpha.14",
-        "published_at": "2026-12-17T07:46:05Z",
-        "html_url": "https://example.test/releases/tag/v0.1.0-alpha.14",
-        "assets": REAL_ASSETS,
-    })
+    payload = build_payload(
+        {
+            "tag_name": "v0.1.0-alpha.14",
+            "published_at": "2026-12-17T07:46:05Z",
+            "html_url": "https://example.test/releases/tag/v0.1.0-alpha.14",
+            "assets": REAL_ASSETS,
+        }
+    )
     assert payload["version"] == "0.1.0-alpha.14"
     assert payload["released"] == "2026-12-17T07:46:05Z"
     assert len(payload["platforms"]) == 7
@@ -116,7 +156,10 @@ def test_each_entry_points_at_its_own_asset(assets):
     assert out["linux-deb-amd64"]["url"] == "https://example.test/deb-amd"
     assert out["linux-rpm-x86_64"]["filename"] == "DNSMesh-0.1.0-alpha.14-1.x86_64.rpm"
     assert out["linux-rpm-x86_64"]["url"] == "https://example.test/rpm-x86"
-    assert out["linux-appimage-amd64"]["filename"] == "DNSMesh_0.1.0-alpha.14_amd64.AppImage"
+    assert (
+        out["linux-appimage-amd64"]["filename"]
+        == "DNSMesh_0.1.0-alpha.14_amd64.AppImage"
+    )
     assert out["linux-appimage-amd64"]["url"] == "https://example.test/appimage-amd"
     assert out["android"]["filename"] == "app-universal-release-debug-signed.apk"
     assert out["android"]["url"] == "https://example.test/apk"
@@ -159,8 +202,12 @@ write_payload = fetch.write_payload
 
 
 def _release(assets, tag="v0.1.0-alpha.14"):
-    return {"tag_name": tag, "published_at": "2026-12-01T00:00:00Z",
-            "html_url": "https://example.test/release", "assets": assets}
+    return {
+        "tag_name": tag,
+        "published_at": "2026-12-01T00:00:00Z",
+        "html_url": "https://example.test/release",
+        "assets": assets,
+    }
 
 
 def _serve(monkeypatch, release):
@@ -182,12 +229,46 @@ def test_write_payload_is_valid_yaml_round_trip(tmp_path):
 
 def test_write_payload_survives_hostile_scalars(tmp_path):
     out = tmp_path / "downloads.yml"
-    payload = {"version": "1: 2 # x", "released": "a\"b\\c\nd",
-               "release_url": "https://e.test/?a=b&c=d",
-               "platforms": [{"id": "x", "label": "Mac — Intel", "filename": "f",
-                              "url": "u", "size_mb": 3}]}
+    payload = {
+        "version": "1: 2 # x",
+        "released": 'a"b\\c\nd',
+        "release_url": "https://e.test/?a=b&c=d",
+        "platforms": [
+            {
+                "id": "x",
+                "label": "Mac — Intel",
+                "filename": "f",
+                "url": "u",
+                "size_mb": 3,
+            }
+        ],
+    }
     write_payload(payload, out)
     assert yaml.safe_load(out.read_text()) == payload
+
+
+def test_write_payload_keeps_astral_characters_parseable(tmp_path):
+    # An emoji is outside the BMP. json.dumps would escape it as a surrogate
+    # pair, which libyaml rejects, so the text must carry the character itself.
+    out = tmp_path / "downloads.yml"
+    payload = {
+        "version": "1.0 \U0001f680",
+        "released": None,
+        "release_url": "https://e.test/",
+        "platforms": [
+            {
+                "id": "x",
+                "label": "Mac \U0001f34e",
+                "filename": "DNSMesh_\U0001f34e.dmg",
+                "url": "u",
+                "size_mb": 3,
+            }
+        ],
+    }
+    write_payload(payload, out)
+    text = out.read_text(encoding="utf-8")
+    assert "\\ud83" not in text.lower()
+    assert yaml.safe_load(text) == payload
 
 
 def test_failed_fetch_leaves_existing_file_untouched(tmp_path, monkeypatch):
@@ -259,9 +340,14 @@ def test_fetch_latest_release_request_shape(monkeypatch):
     seen = {}
 
     class Resp:
-        def __enter__(self): return self
-        def __exit__(self, *a): return False
-        def read(self): return json.dumps({"tag_name": "v1"}).encode()
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def read(self):
+            return json.dumps({"tag_name": "v1"}).encode()
 
     def fake_urlopen(req, timeout=None):
         seen["req"], seen["timeout"] = req, timeout
