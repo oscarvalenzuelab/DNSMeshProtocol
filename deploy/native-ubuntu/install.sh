@@ -66,6 +66,12 @@ step "Sanity checks"
 
 [[ $EUID -eq 0 ]] || die "this script needs root (run via sudo)"
 command -v apt-get >/dev/null || die "apt-get not found; this script targets Ubuntu / Debian"
+# Ubuntu 22.04 has Python 3.10, which cannot install the dnspython release
+# with the current security fixes.
+. /etc/os-release
+if [[ "${ID:-}" == ubuntu ]] && dpkg --compare-versions "${VERSION_ID:-0}" lt 24.04; then
+    die "Ubuntu ${VERSION_ID} is too old for a node. Use Ubuntu 24.04 or later."
+fi
 command -v curl >/dev/null    || die "curl not found; install it first: apt-get install -y curl"
 [[ -d "$INSTALL_DIR" ]]                                  && die "$INSTALL_DIR already exists. Refusing to clobber."
 [[ -d "$ETC_DIR" ]]                                      && die "$ETC_DIR already exists. Refusing to clobber."
@@ -103,14 +109,14 @@ fi
 [[ -n "$DMP_OPERATOR_TOKEN" ]] || die "could not generate an operator token"
 
 # ──────────────────────────────────────────────────────────────────────
-# apt: Python 3.10+, build deps, Caddy, ufw
+# apt: Python 3.11+, build deps, Caddy, ufw
 # ──────────────────────────────────────────────────────────────────────
 
 step "Installing system packages"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 
-# Python: rely on the distro python3 (Ubuntu 22.04 → 3.10, 24.04 → 3.12).
+# Python: rely on the distro python3 (Ubuntu 24.04 → 3.12, Debian 12 → 3.11).
 # Cryptography wheels ship for amd64+arm64, so build-essential is only
 # a fallback for exotic arches. Including it cheaply unblocks weird
 # Droplet variants without bloating amd64/arm64 installs much.
@@ -118,6 +124,8 @@ apt-get install -y -qq \
     python3 python3-venv python3-pip \
     ca-certificates curl gnupg lsb-release \
     ufw openssl >/dev/null
+python3 -c 'import sys; sys.exit(sys.version_info < (3, 11))' \
+    || die "python $(python3 --version | awk '{print $2}') is too old for a node. It needs 3.11 or later (Ubuntu 24.04, Debian 12)."
 ok "python $(python3 --version | awk '{print $2}')"
 
 # Caddy: official upstream apt repo (the Ubuntu repo's `caddy` is years
