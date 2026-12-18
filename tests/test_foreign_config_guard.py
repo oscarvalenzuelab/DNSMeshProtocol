@@ -182,3 +182,47 @@ def config_home(tmp_path, monkeypatch):
     monkeypatch.setenv("DMP_CONFIG_HOME", str(home))
     monkeypatch.setenv("DMP_TOKENS_HOME", str(tmp_path / "tokens"))
     return home
+
+
+class TestTheMultiIdentityLayout:
+    """The shape every desktop-app user actually has.
+
+    ~/.dmp/identities/index.yaml with one directory per identity, and no
+    config.yaml at the top level at all. Found by pointing the guard at a real
+    installation rather than at a fixture: the fixtures above all have a
+    config.yaml, so none of them could reach this case.
+    """
+
+    def test_the_app_identities_dir_is_refused_before_the_run_init_advice(
+        self, config_home, monkeypatch, capsys
+    ):
+        """ "run `dnsmesh init`" is the wrong advice in someone else's directory.
+
+        Before this, the absent-config check won the race and told the user to
+        init here, which is how a split-brain ~/.dmp gets made.
+        """
+        (config_home / "identities" / "someone").mkdir(parents=True)
+        (config_home / "identities" / "index.yaml").write_text(
+            "active: someone\nidentities:\n- username: someone\n  domain: a.test\n"
+        )
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+
+        rc = cli.main(["identity", "show"])
+        out = capsys.readouterr()
+
+        assert rc != 0
+        assert "index.yaml" in out.err
+        # The specific regression: it must not send the user to init here.
+        assert "dnsmesh init" not in out.err
+
+    def test_init_refuses_rather_than_adding_a_config_beside_their_identities(
+        self, config_home, capsys
+    ):
+        (config_home / "identities").mkdir(parents=True)
+        (config_home / "identities" / "index.yaml").write_text("active: someone\n")
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["init", "--no-default-resolvers", "someone"])
+
+        assert exc.value.code != 0
+        assert not (config_home / "config.yaml").exists()

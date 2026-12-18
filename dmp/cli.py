@@ -229,16 +229,19 @@ class CLIConfig:
 
     @classmethod
     def load(cls, path: Path) -> "CLIConfig":
-        if not path.exists():
-            raise FileNotFoundError(
-                f"no config at {path} — run `dnsmesh init <username>` first"
-            )
-        data = yaml.safe_load(path.read_text()) or {}
+        # Order matters: a directory belonging to the other client is refused
+        # before the absent-config message, because "run `dnsmesh init`" is
+        # precisely the wrong advice there.
         if reason := _foreign_config_reason(path):
             raise ForeignConfigError(
                 f"refusing to read {path.parent}: {reason}. Use --config-home "
                 "(or DMP_CONFIG_HOME) to point this CLI at a directory of its own."
             )
+        if not path.exists():
+            raise FileNotFoundError(
+                f"no config at {path} — run `dnsmesh init <username>` first"
+            )
+        data = yaml.safe_load(path.read_text()) or {}
         raw_contacts = data.get("contacts", {}) or {}
         contacts: Dict[str, Dict[str, str]] = {}
         for name, value in raw_contacts.items():
@@ -340,6 +343,12 @@ class CLIConfig:
 # else, so overwriting their config destroys the identity.
 _FOREIGN_CONFIG_KEYS = ("publish", "kdf_salt_base64", "verifier_spk_hex", "claim_via")
 _FOREIGN_DB_FILENAME = "dmp-rs.sqlite"
+# The desktop app's multi-identity layout: ~/.dmp/identities/index.yaml holds
+# `active:` and the identity list, with one directory per identity beside it.
+# There is no config.yaml at the top level at all, so this is the shape every
+# desktop-app user actually has, and the only one of the three that the
+# file-based checks below cannot see.
+_FOREIGN_INDEX_RELPATH = ("identities", "index.yaml")
 
 
 class ForeignConfigError(RuntimeError):
@@ -365,6 +374,14 @@ def _foreign_config_reason(path: Path) -> Optional[str]:
             data = None
     if isinstance(data, dict) and data.get("username"):
         return None
+
+    index = path.parent.joinpath(*_FOREIGN_INDEX_RELPATH)
+    if index.exists():
+        return (
+            f"{index} is here, so this directory is the dnsmesh-app desktop "
+            "client's, which keeps one directory per identity under "
+            "identities/ and writes no config.yaml of its own"
+        )
 
     sibling = path.parent / _FOREIGN_DB_FILENAME
     if sibling.exists():
