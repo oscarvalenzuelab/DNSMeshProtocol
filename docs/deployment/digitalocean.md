@@ -38,7 +38,7 @@ Plenty for a personal or small-group node.
 
 You need three things before you start:
 
-1. **A Droplet running Ubuntu 22.04 LTS or newer.** 24.04 also fine.
+1. **A Droplet running Ubuntu 24.04 LTS or later.**
    The smallest Basic Droplet (`s-1vcpu-1gb`, $6/mo) is enough for a
    personal node.
 2. **A DNS A record (and ideally AAAA) pointing at the Droplet's
