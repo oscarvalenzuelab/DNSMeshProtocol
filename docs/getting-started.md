@@ -8,18 +8,13 @@ nav_order: 5
 {: .no_toc }
 
 Most people want the app: the [download page]({{ site.baseurl }}/download)
-has installers for macOS, Linux, Windows and Android.
+has installers for macOS, Linux, Windows and Android. The
+[clients page]({{ site.baseurl }}/guide/clients) has the per-platform detail,
+including what to do when your system warns about an unsigned app.
 
 This page is the command-line route. End-to-end in seven steps: install the
 CLI, register on a public node, publish your identity, add a friend, send a
 message. ~5 minutes.
-
-{: .note }
-Prefer a GUI? An alpha desktop + Android app ships installers for
-macOS, Linux, Windows, and Android — see the
-[clients page]({{ site.baseurl }}/guide/clients). Same protocol,
-same DNS plumbing; the rest of this walkthrough sticks with the
-Python CLI.
 
 1. TOC
 {:toc}
