@@ -3,10 +3,13 @@ description: >-
   Federated end-to-end encrypted messaging that tunnels through DNS TXT records.
   Sender-authenticated, signed, with forward secrecy for prekey-consumed messages.
 
-# Pretty URLs and relative links that work both under GitHub Pages (served at
-# /DNSMeshProtocol/) and when previewing locally with `bundle exec jekyll serve`.
-baseurl: /DNSMeshProtocol
-url: "https://oscarvalenzuelab.github.io"
+# The site is served from the custom domain at its root. The Pages workflow
+# passes --baseurl at build time, so this value is only the local-preview
+# default. `url` must name the custom domain: jekyll-seo-tag builds every
+# canonical and og:url from it, and pointing it at github.io told search
+# engines the authoritative copy of every page lived on a different host.
+baseurl: ""
+url: "https://dnsmeshprotocol.org"
 
 # Use Just the Docs as a remote theme so GitHub Pages builds it for us without
 # having to vendor the theme files. Pinned via @main; if you want a specific

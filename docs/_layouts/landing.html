@@ -1,0 +1,550 @@
+---
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  {% seo %}
+  <style>
+    :root {
+      --ink: #0f172a;
+      --body: #475569;
+      --muted: #5b6b84;
+      --line: #e4e9f0;
+      --bg: #ffffff;
+      --bg-alt: #f6f9fc;
+      --blue: #2563eb;
+      --blue-dk: #1d4ed8;
+      --green: #16a34a;
+      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--ink);
+      font-size: 1.0625rem;
+      line-height: 1.7;
+    }
+
+    h1, h2 {
+      font-family: var(--font-sans);
+    }
+
+    h1 {
+      font-size: clamp(2.5rem, 1.4rem + 4vw, 4rem);
+      font-weight: 800;
+      letter-spacing: -0.03em;
+      line-height: 1.08;
+    }
+
+    h2 {
+      font-size: clamp(1.9rem, 1.3rem + 2.2vw, 2.75rem);
+      font-weight: 800;
+      letter-spacing: -0.02em;
+    }
+
+    .container {
+      max-width: 72rem;
+      margin-inline: auto;
+      padding-inline: 1.5rem;
+    }
+
+    section {
+      padding-block: clamp(4rem, 9vw, 7rem);
+    }
+
+    .btn-primary {
+      background-color: var(--blue);
+      color: #ffffff;
+      border-radius: 999px;
+      padding: 0.9rem 1.6rem;
+      font-weight: 600;
+      text-decoration: none;
+      display: inline-block;
+    }
+
+    .btn-ghost {
+      background-color: #fff;
+      color: var(--blue);
+      border: 1px solid var(--blue);
+      border-radius: 999px;
+      padding: 0.9rem 1.6rem;
+      font-weight: 600;
+      text-decoration: none;
+      display: inline-block;
+    }
+
+    .btn-ghost:hover {
+      background-color: var(--blue);
+      color: #ffffff;
+    }
+
+    .phone {
+      width: min(310px, 80vw);
+      margin-inline: auto;
+      border-radius: 36px;
+      border: 10px solid #10151f;
+      background: #10151f;
+      box-shadow: 0 30px 60px -20px rgba(15,23,42,0.35);
+      overflow: hidden;
+    }
+
+    .phone img {
+      display: block;
+      width: 100%;
+      height: auto;
+    }
+
+    @keyframes rise {
+      from { transform: translateY(18px) }
+      to { transform: none }
+    }
+
+    @supports (animation-timeline: view()) {
+      .reveal {
+        animation: rise linear both;
+        animation-timeline: view();
+        animation-range: entry 10% cover 28%;
+      }
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation: none !important;
+        transition: none !important;
+      }
+    }
+
+    .dmp-body {
+      max-width: 44rem;
+      margin-inline: auto;
+      padding-block: 1rem;
+    }
+
+    .dmp-body h1,
+    .dmp-body h2,
+    .dmp-body h3,
+    .dmp-body h4,
+    .dmp-body h5,
+    .dmp-body h6 {
+      font-weight: 700;
+    }
+
+    .dmp-body pre,
+    .dmp-body code {
+      font-family: monospace;
+      background-color: var(--bg-alt);
+      border: 1px solid var(--line);
+      border-radius: 10px;
+      padding: 1rem;
+      overflow-x: auto;
+    }
+
+    .warning {
+      border-left: 3px solid #dc2626;
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+      background-color: rgba(220, 38, 38, 0.05);
+    }
+
+    .warning::before {
+      content: "Warning";
+      color: #dc2626;
+      font-weight: 700;
+    }
+
+    .note {
+      border-left: 3px solid #2563eb;
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+      background-color: rgba(37, 99, 235, 0.05);
+    }
+
+    .note::before {
+      content: "Note";
+      color: #2563eb;
+      font-weight: 700;
+    }
+
+    .tip {
+      border-left: 3px solid #16a34a;
+      border-radius: 12px;
+      padding: 1rem 1.25rem;
+      background-color: rgba(22, 163, 74, 0.05);
+    }
+
+    .tip::before {
+      content: "Tip";
+      color: #16a34a;
+      font-weight: 700;
+    }
+
+    /* Fix for header nav links */
+    .sticky-header nav a {
+      color: var(--ink);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .sticky-header nav a.btn-primary {
+      color: #ffffff;
+    }
+
+    .sticky-header nav a:hover {
+      color: var(--blue);
+    }
+
+    /* Fix for footer links */
+    footer a {
+      color: var(--blue);
+      text-decoration: none;
+    }
+
+    footer a:hover {
+      text-decoration: underline;
+    }
+
+    /* Mesh section styles */
+    .mesh { background: #0b1120; color: #e2e8f0; padding-block: clamp(4rem,9vw,6rem); }
+    .mesh h2 { color: #fff; text-align: center; }
+    .mesh-sub { color: #94a3b8; text-align: center; max-width: 42rem;
+                margin: 1rem auto 2.5rem; }
+    .mesh-stage { position: relative; }
+    #mesh-svg { width: 100%; height: auto; display: block; }
+    .mesh-status { text-align: center; color: #94a3b8; font-size: 0.875rem;
+                   margin-top: 1rem; }
+    .mesh-status a { color: #4ade80; }
+    .node-dot { fill: #22c55e; }
+    .node-halo { fill: #22c55e; opacity: 0.35; transform-origin: center;
+                 transform-box: fill-box; animation: pulse 2.6s ease-out infinite; }
+    .node-label { fill: #cbd5e1; font-size: 13px; font-family: inherit; }
+    .node-sub { fill: #64748b; font-size: 11px; font-family: inherit; }
+    .mesh-link { stroke: #1e3a5f; stroke-width: 1.4; fill: none; }
+    .mesh-grid { stroke: #15203a; stroke-width: 1; fill: none; }
+    .packet { fill: #4ade80; }
+    @keyframes pulse { 0% { transform: scale(1); opacity: 0.5 }
+                       70% { transform: scale(2.6); opacity: 0 }
+                       100% { transform: scale(2.6); opacity: 0 } }
+    @media (prefers-reduced-motion: reduce) {
+      .node-halo { animation: none; opacity: 0.3; }
+    }
+  </style>
+</head>
+<body>
+  <header class="sticky-header">
+    <div class="container">
+      <nav style="display: flex; align-items: center; gap: 2rem;">
+        <a href="{{ site.baseurl }}/" style="font-weight: 800; color: var(--ink); text-decoration: none;">DNS Mesh</a>
+        <a href="{{ site.baseurl }}/how-it-works">How it works</a>
+        <a href="{{ site.baseurl }}/overview">Overview</a>
+        <a href="{{ site.baseurl }}/deployment">Run a node</a>
+        <a href="{{ site.baseurl }}/source">Source</a>
+        <a href="{{ site.baseurl }}/getting-started" class="btn-primary" style="margin-left: auto;">Get started</a>
+      </nav>
+    </div>
+  </header>
+
+<main>
+  <section class="hero">
+    <div class="container">
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; align-items: center;">
+        <div class="reveal" style="animation-delay: 0ms;">
+          <h1 style="margin-bottom: 1.5rem;">Private messaging with no server to block.</h1>
+          <p style="max-width: 34rem; margin-bottom: 2rem;">DNS Mesh carries end-to-end encrypted messages inside ordinary DNS records. No company to subpoena, no app store to ask, no server to seize. It runs on infrastructure the internet already has.</p>
+          <div style="margin-block: 1.5rem;">
+            <a href="{{ site.baseurl }}/getting-started" class="btn-primary">Get started</a>
+            <a href="{{ site.baseurl }}/how-it-works" class="btn-ghost" style="margin-inline-start: 0.75rem;">See how it works</a>
+          </div>
+          <p style="color: var(--muted); font-size: 0.875rem;">Free and open source. Desktop, Android and command line.</p>
+        </div>
+        <div class="reveal" style="animation-delay: 120ms;">
+          <div class="phone">
+            <img src="{{ site.baseurl }}/assets/img/app-chats.png"
+                 alt="DNS Mesh chat list showing two conversations" width="400" height="860">
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="trust-strip" style="background-color: var(--bg-alt);">
+    <div class="container">
+      <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 2rem; align-items: center; text-align: center;">
+        <div class="reveal">
+          <strong>End-to-end encrypted</strong>
+          <p style="color: var(--body); font-size: 0.875rem;">Signed and sealed on your device.</p>
+        </div>
+        <div class="reveal">
+          <strong>No central server</strong>
+          <p style="color: var(--body); font-size: 0.875rem;">Messages live in the public DNS.</p>
+        </div>
+        <div class="reveal">
+          <strong>Open source, auditable</strong>
+          <p style="color: var(--body); font-size: 0.875rem;">Read every line before you trust it.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="mesh">
+    <div class="wrap">
+      <h2>The network, right now.</h2>
+      <p class="mesh-sub">Every node below is a real operator publishing live
+         heartbeats into the public DNS.</p>
+      <div class="mesh-stage">
+        <svg id="mesh-svg" viewBox="0 0 1000 500" role="img"
+             aria-label="World map of live DNS Mesh nodes and the links between them"></svg>
+        <p id="mesh-status" class="mesh-status">Loading the live directory…</p>
+      </div>
+      <noscript>
+        <p class="mesh-status">This map needs JavaScript. The same data is in
+          <a href="{{ site.baseurl }}/directory/feed.json">feed.json</a>.</p>
+      </noscript>
+    </div>
+  </section>
+
+  <section class="feature-a">
+    <div class="container">
+      <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; align-items: center;">
+        <div class="reveal" style="animation-delay: 0ms;">
+          <div class="phone">
+            <img src="{{ site.baseurl }}/assets/img/app-thread.png"
+                 alt="A DNS Mesh conversation" width="400" height="860">
+          </div>
+        </div>
+        <div class="reveal" style="animation-delay: 120ms;">
+          <h2>Every message is signed by the sender.</h2>
+          <p>A relay can carry your message without being trusted to say who wrote it. Each record is sender-authenticated with Ed25519 and verified on the recipient's device before a single word is shown.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="feature-b" style="background-color: var(--bg-alt);">
+    <div class="container">
+      <div style="max-width: 46rem; margin-inline: auto; text-align: center;">
+        <h2>This is what a message looks like on the wire.</h2>
+        <p>It is a DNS record. Nothing about it needs a company's permission to move.</p>
+        <div style="background-color: #0f172a; border-radius: 14px; padding: 1.25rem; overflow-x: auto; text-align: left; font-family: monospace; font-size: 0.8125rem; color: #7dd3fc; line-height: 1.7; margin-block: 1.5rem;">
+          <pre>_dmp.alice.example.  300  IN  TXT
+    "v=dmp1;t=msg;eyJ0eXBlIjoibXNnIiwidiI6MX0…"</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section class="cards">
+    <div class="container">
+      <div style="display: grid; grid-template-columns: repeat(3, 1fr); gap: 1.5rem;">
+        <div class="reveal" style="background-color: #fff; border: 1px solid var(--line); border-radius: 18px; padding: 2rem; box-shadow: 0 1px 2px rgba(15,23,42,0.04);">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M14 2C10.5 2 7 4 7 7.5C7 10.5 10 13 14 13C18 13 21 10.5 21 7.5C21 4 18 2 14 2Z" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M14 13V21" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M10 17H18" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <h3>Nothing to seize</h3>
+          <p>Messages ride on DNS infrastructure that already exists, so there is no central server to subpoena, block or switch off.</p>
+        </div>
+        <div class="reveal" style="background-color: #fff; border: 1px solid var(--line); border-radius: 18px; padding: 2rem; box-shadow: 0 1px 2px rgba(15,23,42,0.04);">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M16 12C16 13.1046 15.1046 14 14 14C12.8954 14 12 13.1046 12 12C12 10.8954 12.8954 10 14 10C15.1046 10 16 10.8954 16 12Z" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M12 17C12 16.4477 12.4477 16 13 16H15C15.5523 16 16 16.4477 16 17V20C16 20.5523 15.5523 21 15 21H13C12.4477 21 12 20.5523 12 20V17Z" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M10 18H18" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M14 13V20" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <h3>Your keys, your device</h3>
+          <p>Keys are derived from your passphrase and never leave your machine. Nobody else can hold them for you.</p>
+        </div>
+        <div class="reveal" style="background-color: #fff; border: 1px solid var(--line); border-radius: 18px; padding: 2rem; box-shadow: 0 1px 2px rgba(15,23,42,0.04);">
+          <svg width="28" height="28" viewBox="0 0 28 28" fill="none" xmlns="http://www.w3.org/2000/svg">
+            <path d="M12 14H16" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M14 12V16" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M15 2C13.5 2 12 3.5 12 5C12 6.5 13.5 8 15 8C16.5 8 18 6.5 18 5C18 3.5 16.5 2 15 2Z" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <path d="M9 12C9 7.5 13 4 15 4C17 4 21 7.5 21 12C21 16.5 17 20 15 20C13 20 9 16.5 9 12Z" stroke="var(--blue)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+          </svg>
+          <h3>Yesterday stays shut</h3>
+          <p>Prekey messages get forward secrecy. A key recovered today does not reopen the traffic that came before it.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <div class="dmp-body">
+    {{ content }}
+  </div>
+
+  <section class="cta" style="background: linear-gradient(135deg, #2563eb, #1e40af); color: #fff; text-align: center; padding-block: clamp(4rem, 9vw, 6rem);">
+    <div class="container">
+      <h2 style="color: #fff;">Send your first message in five minutes.</h2>
+      <p style="color: rgba(255,255,255,0.85); max-width: 34rem; margin-inline: auto;">You need a domain you control and a terminal. The guide does the rest.</p>
+      <a href="{{ site.baseurl }}/getting-started" class="btn-primary" style="background-color: #fff; color: var(--blue); border-radius: 999px; font-weight: 700; padding: 0.95rem 2rem; margin-block: 1.5rem;">Get started</a>
+    </div>
+  </main>
+  <footer style="background-color: #fff; border-top: 1px solid var(--line); padding-block: 2.5rem; font-size: 0.875rem; color: var(--muted); text-align: center;">
+    <div class="container">
+      <p style="margin-block: 0.75rem;">
+        <a href="{{ site.baseurl }}/overview" style="color: var(--muted); margin-inline: 1rem;">Overview</a>
+        <a href="{{ site.baseurl }}/deployment" style="color: var(--muted); margin-inline: 1rem;">Run a node</a>
+        <a href="https://github.com/oscarvalenzuelab/DNSMeshProtocol" style="color: var(--muted); margin-inline: 1rem;">Source on GitHub</a>
+      </p>
+    </div>
+  </footer>
+
+  <style>
+    :focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 3px;
+    }
+  </style>
+
+  <script>
+    (function() {
+      try {
+        fetch("{{ site.baseurl }}/directory/feed.json")
+          .then(response => {
+            if (!response.ok) {
+              throw new Error('Network response was not ok');
+            }
+            return response.json();
+          })
+          .then(feed => {
+            if (!feed || !Array.isArray(feed.nodes)) {
+              document.getElementById('mesh-status').textContent = "Could not reach the live directory.";
+              return;
+            }
+
+            const svg = document.getElementById('mesh-svg');
+            const status = document.getElementById('mesh-status');
+
+            // Draw grid
+            for (let y = 100; y < 500; y += 100) {
+              const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+              line.setAttribute("x1", "0");
+              line.setAttribute("y1", y);
+              line.setAttribute("x2", "1000");
+              line.setAttribute("y2", y);
+              line.setAttribute("class", "mesh-grid");
+              svg.appendChild(line);
+            }
+
+            for (let x = 200; x < 1000; x += 200) {
+              const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+              line.setAttribute("x1", x);
+              line.setAttribute("y1", "0");
+              line.setAttribute("x2", x);
+              line.setAttribute("y2", "500");
+              line.setAttribute("class", "mesh-grid");
+              svg.appendChild(line);
+            }
+
+            // Draw links
+            if (feed.seen_edges && Array.isArray(feed.seen_edges)) {
+              feed.seen_edges.forEach((edge, i) => {
+                const fromNode = feed.nodes.find(n => n.operator_spk_hex === edge.from_spk);
+                const toNode = feed.nodes.find(n => n.operator_spk_hex === edge.to_spk);
+
+                if (!fromNode || !toNode) return;
+
+                const x1 = (fromNode.geo.lon + 180) / 360 * 1000;
+                const y1 = (90 - fromNode.geo.lat) / 180 * 500;
+                const x2 = (toNode.geo.lon + 180) / 360 * 1000;
+                const y2 = (90 - toNode.geo.lat) / 180 * 500;
+
+                // Midpoint
+                const cx = (x1 + x2) / 2;
+                const cy = (y1 + y2) / 2 - 60;
+
+                const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+                path.setAttribute("d", `M ${x1} ${y1} Q ${cx} ${cy} ${x2} ${y2}`);
+                path.setAttribute("class", "mesh-link");
+                path.setAttribute("id", `edge${i}`);
+                svg.appendChild(path);
+
+                // Add packet animation
+                const circle = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+                circle.setAttribute("r", "3.5");
+                circle.setAttribute("class", "packet");
+
+                const animateMotion = document.createElementNS("http://www.w3.org/2000/svg", "animateMotion");
+                animateMotion.setAttribute("dur", "3s");
+                animateMotion.setAttribute("repeatCount", "indefinite");
+                animateMotion.setAttribute("begin", `${i * 0.9}s`);
+
+                const mpath = document.createElementNS("http://www.w3.org/2000/svg", "mpath");
+                mpath.setAttribute("href", `#edge${i}`);
+                mpath.setAttributeNS("http://www.w3.org/1999/xlink","xlink:href","#edge${i}");
+
+                animateMotion.appendChild(mpath);
+                circle.appendChild(animateMotion);
+                svg.appendChild(circle);
+              });
+            }
+
+            // Draw nodes
+            if (feed.nodes && Array.isArray(feed.nodes)) {
+              feed.nodes.forEach(node => {
+                const x = (node.geo.lon + 180) / 360 * 1000;
+                const y = (90 - node.geo.lat) / 180 * 500;
+
+                // Halo
+                const halo = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+                halo.setAttribute("class", "node-halo");
+                halo.setAttribute("r", "6");
+                halo.setAttribute("cx", x);
+                halo.setAttribute("cy", y);
+                svg.appendChild(halo);
+
+                // Dot
+                const dot = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+                dot.setAttribute("class", "node-dot");
+                dot.setAttribute("r", "5");
+                dot.setAttribute("cx", x);
+                dot.setAttribute("cy", y);
+                svg.appendChild(dot);
+
+                // Label
+                const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
+                label.setAttribute("class", "node-label");
+                label.setAttribute("x", x + 12);
+                label.setAttribute("y", y + 4);
+                label.textContent = node.geo.city;
+                svg.appendChild(label);
+
+                // Sublabel
+                const sublabel = document.createElementNS("http://www.w3.org/2000/svg", "text");
+                sublabel.setAttribute("class", "node-sub");
+                sublabel.setAttribute("x", x + 12);
+                sublabel.setAttribute("y", y + 19);
+                sublabel.textContent = node.geo.country;
+                svg.appendChild(sublabel);
+
+                // Adjust label position if it's too far right
+                if (x > 820) {
+                  label.setAttribute("text-anchor", "end");
+                  label.setAttribute("x", x - 12);
+                  sublabel.setAttribute("text-anchor", "end");
+                  sublabel.setAttribute("x", x - 12);
+                }
+              });
+            }
+
+            status.textContent = feed.node_count + " nodes live · " + feed.seen_edges.length + " links seen";
+          })
+          .catch(error => {
+            document.getElementById('mesh-status').textContent = "Could not reach the live directory.";
+          });
+      } catch (error) {
+        document.getElementById('mesh-status').textContent = "Could not reach the live directory.";
+      }
+    })();
+  </script>
+</body>
+</html>
