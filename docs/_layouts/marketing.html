@@ -1,0 +1,48 @@
+---
+---
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  {% seo %}
+  {% include site-style.html %}
+</head>
+<body>
+  <header class="sticky-header">
+    <div class="container">
+      <nav style="display: flex; align-items: center; gap: 2rem;">
+        <a href="{{ site.baseurl }}/" style="font-weight: 800; color: var(--ink); text-decoration: none;">DNS Mesh</a>
+        <a href="{{ site.baseurl }}/how-it-works">How it works</a>
+        <a href="{{ site.baseurl }}/overview">Overview</a>
+        <a href="{{ site.baseurl }}/deployment">Run a node</a>
+        <a href="https://github.com/oscarvalenzuelab/DNSMeshProtocol">Source</a>
+        <a href="{{ site.baseurl }}/getting-started" class="btn-primary" style="margin-left: auto;">Get started</a>
+      </nav>
+    </div>
+  </header>
+
+  <main>
+    <div class="container" style="padding-block: clamp(3rem, 7vw, 5rem);">
+      {{ content }}
+    </div>
+  </main>
+
+  <footer style="background-color: #fff; border-top: 1px solid var(--line); padding-block: 2.5rem; font-size: 0.875rem; color: var(--muted); text-align: center;">
+    <div class="container">
+      <p style="margin-block: 0.75rem;">
+        <a href="{{ site.baseurl }}/overview" style="color: var(--muted); margin-inline: 1rem;">Overview</a>
+        <a href="{{ site.baseurl }}/deployment" style="color: var(--muted); margin-inline: 1rem;">Run a node</a>
+        <a href="https://github.com/oscarvalenzuelab/DNSMeshProtocol" style="color: var(--muted); margin-inline: 1rem;">Source on GitHub</a>
+      </p>
+    </div>
+  </footer>
+
+  <style>
+    :focus-visible {
+      outline: 2px solid var(--blue);
+      outline-offset: 3px;
+    }
+  </style>
+</body>
+</html>
