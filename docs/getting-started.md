@@ -7,8 +7,12 @@ nav_order: 5
 # Getting Started
 {: .no_toc }
 
-End-to-end in seven steps: install the CLI, register on a public node,
-publish your identity, add a friend, send a message. ~5 minutes.
+Most people want the app: the [download page]({{ site.baseurl }}/download)
+has installers for macOS, Linux, Windows and Android.
+
+This page is the command-line route. End-to-end in seven steps: install the
+CLI, register on a public node, publish your identity, add a friend, send a
+message. ~5 minutes.
 
 {: .note }
 Prefer a GUI? An alpha desktop + Android app ships installers for
