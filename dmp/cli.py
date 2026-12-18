@@ -229,6 +229,14 @@ class CLIConfig:
 
     @classmethod
     def load(cls, path: Path) -> "CLIConfig":
+        # Order matters: a directory belonging to the other client is refused
+        # before the absent-config message, because "run `dnsmesh init`" is
+        # precisely the wrong advice there.
+        if reason := _foreign_config_reason(path):
+            raise ForeignConfigError(
+                f"refusing to read {path.parent}: {reason}. Use --config-home "
+                "(or DMP_CONFIG_HOME) to point this CLI at a directory of its own."
+            )
         if not path.exists():
             raise FileNotFoundError(
                 f"no config at {path} — run `dnsmesh init <username>` first"
@@ -318,12 +326,157 @@ class CLIConfig:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump(asdict(self), sort_keys=True))
+        # Merge over whatever is already there rather than replacing it.
+        # The Rust CLI defaults to this same ~/.dmp/config.yaml and shares
+        # `username`, `domain` and `kdf_salt` with us deliberately, so the same
+        # passphrase derives the same identity in both. Its other keys --
+        # db_path, resolvers, publish, cloudflare -- are ones we do not model,
+        # and re-emitting asdict() alone dropped every one of them. That made
+        # any of this CLI's 15 config-writing commands silently strip the other
+        # client's settings, including the path to the encrypted store holding
+        # its prekeys. Our own fields still win; we only decline to delete what
+        # we do not understand.
+        merged: Dict[str, object] = {}
+        if path.exists():
+            try:
+                existing = yaml.safe_load(path.read_text())
+            except yaml.YAMLError:
+                existing = None
+            if isinstance(existing, dict):
+                merged.update(existing)
+        ours = asdict(self)
+        if merged:
+            # Only when merging into a file somebody else wrote. A fresh config
+            # still gets every default spelled out, so a later load cannot
+            # KeyError on a field added since.
+            #
+            # An absent key is not the same as an empty one. The Rust CLI reads
+            # a missing `kdf_salt` as "use the SDK's default salt"; writing
+            # `kdf_salt: ''` turns that into Some("") and its KDF then refuses
+            # the zero-length salt outright. So introduce nothing empty that was
+            # not already there -- but keep updating any key that was.
+            ours = {
+                key: value
+                for key, value in ours.items()
+                if key in merged or value not in ("", None, [], {})
+            }
+        merged.update(ours)
+        path.write_text(yaml.safe_dump(merged, sort_keys=True))
         # Tighten permissions — config can leak your node endpoint + token.
         try:
             os.chmod(path, 0o600)
         except OSError:
             pass
+
+
+# Three clients share ~/.dmp, and only one of them is unusable here.
+#
+# The Rust CLI (dnsmesh-rs) defaults to this same config.yaml and reads
+# `username`, `domain` and `kdf_salt` in our spellings and our hex on purpose,
+# so one passphrase derives one identity in both. Its own `db_path`,
+# `resolvers`, `publish` and `cloudflare` are ours to preserve, not to drop.
+#
+# The desktop app's config shares no key with ours at all: these four, with the
+# identity in a SQLCipher-encrypted `dmp-rs.sqlite`. Its multi-identity layout
+# writes no top-level config and keeps identities/index.yaml instead.
+#
+# What makes this destructive rather than merely confusing is the database: it
+# holds the only copy of its identity's prekeys, and the config beside it is
+# the only thing naming it.
+_FOREIGN_CONFIG_KEYS = ("publish", "kdf_salt_base64", "verifier_spk_hex", "claim_via")
+_FOREIGN_DB_FILENAME = "dmp-rs.sqlite"
+# The desktop app's multi-identity layout: ~/.dmp/identities/index.yaml holds
+# `active:` and the identity list, with one directory per identity beside it.
+# There is no config.yaml at the top level at all, so this is the shape every
+# desktop-app user actually has, and the only one of the three that the
+# file-based checks below cannot see.
+_FOREIGN_INDEX_RELPATH = ("identities", "index.yaml")
+
+
+class ForeignConfigError(RuntimeError):
+    """The config dir holds another DNS Mesh implementation's state, not ours."""
+
+
+def _foreign_config_reason(path: Path) -> Optional[str]:
+    """Say why `path` belongs to the Rust CLI / desktop app, or None if it is ours.
+
+    `username` is the discriminator, deliberately, and `kdf_salt` is not: a
+    config written before the kdf_salt field existed legitimately has no salt
+    and falls back to the library default (see `_make_client`), so keying on the
+    salt would refuse working installs. Every config this CLI writes carries
+    `username`; theirs carries none, keeping the name in `identities/index.yaml`.
+    """
+    data: object = None
+    if path.exists():
+        try:
+            data = yaml.safe_load(path.read_text())
+        except yaml.YAMLError:
+            # Unparseable: say nothing about ownership from the contents, but
+            # the sibling database below still decides.
+            data = None
+    if isinstance(data, dict) and data.get("username"):
+        return None
+
+    index = path.parent.joinpath(*_FOREIGN_INDEX_RELPATH)
+    if index.exists():
+        return (
+            f"{index} is here, so this directory is the dnsmesh-app desktop "
+            "client's, which keeps one directory per identity under "
+            "identities/ and writes no config.yaml of its own"
+        )
+
+    sibling = path.parent / _FOREIGN_DB_FILENAME
+    if sibling.exists():
+        return (
+            f"{sibling} is here, so this directory belongs to the dnsmesh-app "
+            "desktop client or the Rust CLI. That database is encrypted and "
+            "holds the only copy of its identity keys"
+        )
+    if isinstance(data, dict):
+        found = [key for key in _FOREIGN_CONFIG_KEYS if key in data]
+        if found:
+            return (
+                f"{path} carries {', '.join(found)} and no username, which is "
+                "the dnsmesh-app desktop client / Rust CLI config format, not "
+                "this CLI's"
+            )
+    return None
+
+
+def _other_client_store_reason(path: Path) -> Optional[str]:
+    """Say why another client's identity store sits beside `path`, or None.
+
+    Deliberately ignores `username`. `_foreign_config_reason` asks "can this CLI
+    read this config", and a config carrying a username is readable — the Rust
+    CLI shares one with us by design. This asks the narrower question "may this
+    CLI mint a new identity in this directory", and the answer is no wherever an
+    encrypted store is already keyed to the old one. Measured 2026-12-18:
+    `init --force` on a Rust-CLI home replaced `kdf_salt` with fresh random
+    bytes and reset `domain`, leaving every unmodelled key in place. The file
+    looked untouched and the passphrase derived a different identity.
+    """
+    for candidate in (
+        path.parent / _FOREIGN_DB_FILENAME,
+        path.parent.joinpath(*_FOREIGN_INDEX_RELPATH),
+    ):
+        if candidate.exists():
+            return (
+                f"{candidate} is here, so an identity already exists in this "
+                "directory and this command would mint a new one over it"
+            )
+    return None
+
+
+def _refuse_foreign_config(path: Path) -> None:
+    """Exit rather than read or overwrite another implementation's config."""
+    reason = _foreign_config_reason(path) or _other_client_store_reason(path)
+    if reason:
+        _die(
+            1,
+            f"refusing to touch {path.parent}: {reason}. "
+            "Use --config-home (or DMP_CONFIG_HOME) to point this CLI at a "
+            "directory of its own.",
+        )
 
 
 def _config_path() -> Path:
@@ -1648,6 +1801,11 @@ def _die(code: int, msg: str) -> None:
 
 def cmd_init(args: argparse.Namespace) -> int:
     path = _config_path()
+    # Before --force, never after it: --force means "replace my config", never
+    # "replace a different program's". Measured 2026-12-18, `init --force`
+    # against a desktop-app layout rewrote config.yaml 385 -> 822 bytes and
+    # left dmp-rs.sqlite orphaned, which loses the identity for good.
+    _refuse_foreign_config(path)
     if path.exists() and not args.force:
         _die(1, f"config already exists at {path} (use --force to overwrite)")
 
@@ -5447,7 +5605,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             os.environ["DMP_TOKENS_HOME"] = str(Path(args.config_home) / "tokens")
     if getattr(args, "tokens_home", None):
         os.environ["DMP_TOKENS_HOME"] = args.tokens_home
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ForeignConfigError as exc:
+        # Narrow on purpose: this catches only the guard's own refusal, so no
+        # other error is turned into a tidy message that hides a real fault.
+        print(f"dnsmesh: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
