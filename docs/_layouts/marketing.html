@@ -9,18 +9,7 @@
   {% include site-style.html %}
 </head>
 <body>
-  <header class="sticky-header">
-    <div class="container">
-      <nav style="display: flex; align-items: center; gap: 2rem;">
-        <a href="{{ site.baseurl }}/" style="font-weight: 800; color: var(--ink); text-decoration: none;">DNS Mesh</a>
-        <a href="{{ site.baseurl }}/how-it-works">How it works</a>
-        <a href="{{ site.baseurl }}/overview">Overview</a>
-        <a href="{{ site.baseurl }}/deployment">Run a node</a>
-        <a href="https://github.com/oscarvalenzuelab/DNSMeshProtocol">Source</a>
-        <a href="{{ site.baseurl }}/getting-started" class="btn-primary" style="margin-left: auto;">Get started</a>
-      </nav>
-    </div>
-  </header>
+  {% include site-header.html %}
 
   <main>
     <div class="container" style="padding-block: clamp(3rem, 7vw, 5rem);">
