@@ -344,7 +344,23 @@ class CLIConfig:
                 existing = None
             if isinstance(existing, dict):
                 merged.update(existing)
-        merged.update(asdict(self))
+        ours = asdict(self)
+        if merged:
+            # Only when merging into a file somebody else wrote. A fresh config
+            # still gets every default spelled out, so a later load cannot
+            # KeyError on a field added since.
+            #
+            # An absent key is not the same as an empty one. The Rust CLI reads
+            # a missing `kdf_salt` as "use the SDK's default salt"; writing
+            # `kdf_salt: ''` turns that into Some("") and its KDF then refuses
+            # the zero-length salt outright. So introduce nothing empty that was
+            # not already there -- but keep updating any key that was.
+            ours = {
+                key: value
+                for key, value in ours.items()
+                if key in merged or value not in ("", None, [], {})
+            }
+        merged.update(ours)
         path.write_text(yaml.safe_dump(merged, sort_keys=True))
         # Tighten permissions — config can leak your node endpoint + token.
         try:
@@ -353,13 +369,20 @@ class CLIConfig:
             pass
 
 
-# The Rust CLI (dnsmesh-rs) and the Tauri desktop app keep their state in the
-# same ~/.dmp as this CLI and agree with it on nothing. Measured 2026-12-18:
-# the two sets of top-level config keys do not overlap at all. This CLI writes
-# 34 keys led by `username`; theirs are these four, with the identity itself in
-# a SQLCipher-encrypted `dmp-rs.sqlite` beside the config. Those keys are the
-# only thing pointing at that database and the identity keys exist nowhere
-# else, so overwriting their config destroys the identity.
+# Three clients share ~/.dmp, and only one of them is unusable here.
+#
+# The Rust CLI (dnsmesh-rs) defaults to this same config.yaml and reads
+# `username`, `domain` and `kdf_salt` in our spellings and our hex on purpose,
+# so one passphrase derives one identity in both. Its own `db_path`,
+# `resolvers`, `publish` and `cloudflare` are ours to preserve, not to drop.
+#
+# The desktop app's config shares no key with ours at all: these four, with the
+# identity in a SQLCipher-encrypted `dmp-rs.sqlite`. Its multi-identity layout
+# writes no top-level config and keeps identities/index.yaml instead.
+#
+# What makes this destructive rather than merely confusing is the database: it
+# holds the only copy of its identity's prekeys, and the config beside it is
+# the only thing naming it.
 _FOREIGN_CONFIG_KEYS = ("publish", "kdf_salt_base64", "verifier_spk_hex", "claim_via")
 _FOREIGN_DB_FILENAME = "dmp-rs.sqlite"
 # The desktop app's multi-identity layout: ~/.dmp/identities/index.yaml holds
@@ -420,9 +443,33 @@ def _foreign_config_reason(path: Path) -> Optional[str]:
     return None
 
 
+def _other_client_store_reason(path: Path) -> Optional[str]:
+    """Say why another client's identity store sits beside `path`, or None.
+
+    Deliberately ignores `username`. `_foreign_config_reason` asks "can this CLI
+    read this config", and a config carrying a username is readable — the Rust
+    CLI shares one with us by design. This asks the narrower question "may this
+    CLI mint a new identity in this directory", and the answer is no wherever an
+    encrypted store is already keyed to the old one. Measured 2026-12-18:
+    `init --force` on a Rust-CLI home replaced `kdf_salt` with fresh random
+    bytes and reset `domain`, leaving every unmodelled key in place. The file
+    looked untouched and the passphrase derived a different identity.
+    """
+    for candidate in (
+        path.parent / _FOREIGN_DB_FILENAME,
+        path.parent.joinpath(*_FOREIGN_INDEX_RELPATH),
+    ):
+        if candidate.exists():
+            return (
+                f"{candidate} is here, so an identity already exists in this "
+                "directory and this command would mint a new one over it"
+            )
+    return None
+
+
 def _refuse_foreign_config(path: Path) -> None:
     """Exit rather than read or overwrite another implementation's config."""
-    reason = _foreign_config_reason(path)
+    reason = _foreign_config_reason(path) or _other_client_store_reason(path)
     if reason:
         _die(
             1,

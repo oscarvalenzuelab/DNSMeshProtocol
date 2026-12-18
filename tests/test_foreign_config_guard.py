@@ -82,7 +82,7 @@ class TestAForeignConfigIsRefused:
     def test_a_sibling_rust_database_alone_is_enough_to_refuse(
         self, config_home, monkeypatch, capsys
     ):
-        """An encrypted database beside a config we cannot parse is the signal.
+        """An encrypted database beside a config with no username is the signal.
 
         The Rust CLI's flat layout is config.yaml + dmp-rs.sqlite. Even if the
         config were empty or hand-edited, destroying it strands the database,
@@ -290,7 +290,143 @@ class TestASaveDoesNotStripWhatWeDoNotModel:
         """The same loss, reached the way a user reaches it."""
         path = self._shared_config(config_home)
 
-        cli.main(["init", "--no-default-resolvers", "someone", "--force"])
+        cli.main(
+            [
+                "init",
+                "--no-default-resolvers",
+                "someone",
+                "--domain",
+                "b.test",
+                "--force",
+            ]
+        )
 
         after = yaml.safe_load(path.read_text())
         assert {k: after.get(k) for k in self.FOREIGN_KEYS} == self.FOREIGN_KEYS
+        # Control: this passes for an init that wrote nothing at all without it.
+        assert after["domain"] == "b.test"
+
+
+class TestInitWillNotMintOverAnExistingIdentity:
+    """`init` is not a read, and `username` does not make a directory ours.
+
+    A Rust-CLI home carries a username we are happy to read, so the
+    cannot-read-this check passes it. But `init` mints a *new* identity:
+    measured 2026-12-18 it replaced `kdf_salt` with fresh random bytes and reset
+    `domain` to mesh.local, while every unmodelled key survived. The file looked
+    untouched and the passphrase derived a different identity -- worse than the
+    original bug, because preserving the other keys hid the damage.
+
+    The earlier strip test passes over exactly this state, which is why it
+    needed a test of its own rather than a stronger assertion.
+    """
+
+    def _rust_cli_home(self, config_home, with_store=True):
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "username": "someone",
+                    "domain": "dmp.example.test",
+                    "kdf_salt": "ab" * 32,
+                    "db_path": "/custom/dmp-rs.sqlite",
+                }
+            )
+        )
+        if with_store:
+            (config_home / "dmp-rs.sqlite").write_bytes(b"\x33\x71encrypted")
+        return path
+
+    def test_force_refuses_where_an_encrypted_store_already_exists(self, config_home):
+        path = self._rust_cli_home(config_home)
+        before = path.read_bytes()
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["init", "--no-default-resolvers", "someone", "--force"])
+
+        assert exc.value.code != 0
+        assert path.read_bytes() == before
+
+    def test_the_identity_bearing_keys_are_what_must_not_move(self, config_home):
+        """Names the two fields whose change is invisible and identity-fatal."""
+        path = self._rust_cli_home(config_home)
+
+        with pytest.raises(SystemExit):
+            cli.main(["init", "--no-default-resolvers", "someone", "--force"])
+
+        after = yaml.safe_load(path.read_text())
+        assert after["kdf_salt"] == "ab" * 32
+        assert after["domain"] == "dmp.example.test"
+
+    def test_without_a_store_init_still_works(self, config_home):
+        """Control: the refusal must key on the store, not on any config of theirs.
+
+        Without this, the two tests above would pass for a build where `init`
+        refuses every existing config, which breaks `--force` entirely.
+        """
+        path = self._rust_cli_home(config_home, with_store=False)
+
+        rc = cli.main(
+            [
+                "init",
+                "--no-default-resolvers",
+                "someone",
+                "--domain",
+                "b.test",
+                "--force",
+            ]
+        )
+
+        assert rc == 0
+        assert yaml.safe_load(path.read_text())["domain"] == "b.test"
+
+
+class TestAnAbsentKeyIsNotAnEmptyOne:
+    """The Rust CLI reads a missing `kdf_salt` as "use the SDK default salt".
+
+    Writing `kdf_salt: ''` turns that into Some("") and its KDF then refuses the
+    zero-length salt outright, so a Python save broke a working Rust config
+    without touching a single value it had set.
+    """
+
+    def test_a_save_does_not_introduce_an_empty_kdf_salt(self, config_home):
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(yaml.safe_dump({"username": "someone", "domain": "a.test"}))
+
+        cfg = cli.CLIConfig.load(path)
+        cfg.save(path)
+
+        assert "kdf_salt" not in yaml.safe_load(path.read_text())
+
+    def test_a_salt_that_was_there_is_still_updated(self, config_home):
+        """Control: suppressing empties must not become "never write this key"."""
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {"username": "someone", "domain": "a.test", "kdf_salt": "00" * 32}
+            )
+        )
+
+        cfg = cli.CLIConfig.load(path)
+        cfg.kdf_salt = "ff" * 32
+        cfg.save(path)
+
+        assert yaml.safe_load(path.read_text())["kdf_salt"] == "ff" * 32
+
+    def test_a_fresh_config_still_spells_out_its_defaults(self, config_home):
+        """Control: a brand-new config must keep every default key present.
+
+        test_cli.py asserts this too; repeated here because the empty-suppression
+        above is exactly what would break it, and the failure would surface in a
+        file this change does not touch.
+        """
+        cli.main(["init", "--no-default-resolvers", "alice", "--endpoint", "http://x"])
+
+        written = yaml.safe_load((config_home / "config.yaml").read_text())
+
+        assert written["cluster_base_domain"] == ""
+        assert written["cluster_enabled"] is False
+        assert "http_token" in written
