@@ -326,7 +326,26 @@ class CLIConfig:
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(yaml.safe_dump(asdict(self), sort_keys=True))
+        # Merge over whatever is already there rather than replacing it.
+        # The Rust CLI defaults to this same ~/.dmp/config.yaml and shares
+        # `username`, `domain` and `kdf_salt` with us deliberately, so the same
+        # passphrase derives the same identity in both. Its other keys --
+        # db_path, resolvers, publish, cloudflare -- are ones we do not model,
+        # and re-emitting asdict() alone dropped every one of them. That made
+        # any of this CLI's 15 config-writing commands silently strip the other
+        # client's settings, including the path to the encrypted store holding
+        # its prekeys. Our own fields still win; we only decline to delete what
+        # we do not understand.
+        merged: Dict[str, object] = {}
+        if path.exists():
+            try:
+                existing = yaml.safe_load(path.read_text())
+            except yaml.YAMLError:
+                existing = None
+            if isinstance(existing, dict):
+                merged.update(existing)
+        merged.update(asdict(self))
+        path.write_text(yaml.safe_dump(merged, sort_keys=True))
         # Tighten permissions — config can leak your node endpoint + token.
         try:
             os.chmod(path, 0o600)

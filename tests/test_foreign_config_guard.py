@@ -226,3 +226,71 @@ class TestTheMultiIdentityLayout:
 
         assert exc.value.code != 0
         assert not (config_home / "config.yaml").exists()
+
+
+class TestASaveDoesNotStripWhatWeDoNotModel:
+    """The Rust CLI defaults to this same ~/.dmp/config.yaml, by design.
+
+    `crates/dnsmesh-cli/src/config.rs` honours $DMP_CONFIG_HOME then ~/.dmp and
+    reads `username`, `domain` and `kdf_salt` in the same spellings and the same
+    hex as this CLI, explicitly so one passphrase derives one identity in both.
+
+    So a shared config is the supported arrangement, not a mistake, and this
+    CLI must not quietly delete the half it does not model. Re-emitting
+    `asdict(self)` alone did exactly that, through any of 15 config-writing
+    commands rather than only `init --force`.
+    """
+
+    FOREIGN_KEYS = {
+        "db_path": "/custom/dmp-rs.sqlite",
+        "resolvers": ["9.9.9.9"],
+        "publish": {"zone": "a.test", "server": "ns.a.test:53"},
+        "cloudflare": {"zone_id": "deadbeef"},
+    }
+
+    def _shared_config(self, config_home):
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {"username": "someone", "domain": "a.test", "kdf_salt": "ab" * 32}
+                | self.FOREIGN_KEYS
+            )
+        )
+        return path
+
+    def test_a_save_keeps_every_key_we_do_not_model(self, config_home):
+        path = self._shared_config(config_home)
+
+        cfg = cli.CLIConfig.load(path)
+        cfg.save(path)
+
+        after = yaml.safe_load(path.read_text())
+        # Equality, not "contains": a subset check passes for a save that kept
+        # one key and dropped three, which is the regression itself.
+        assert {k: after.get(k) for k in self.FOREIGN_KEYS} == self.FOREIGN_KEYS
+
+    def test_our_own_fields_still_win_over_what_was_there(self, config_home):
+        """Control: preserving must not become "never update anything".
+
+        Without this, the test above would pass for a save() that wrote
+        nothing at all.
+        """
+        path = self._shared_config(config_home)
+
+        cfg = cli.CLIConfig.load(path)
+        cfg.username = "renamed"
+        cfg.save(path)
+
+        after = yaml.safe_load(path.read_text())
+        assert after["username"] == "renamed"
+        assert after["db_path"] == self.FOREIGN_KEYS["db_path"]
+
+    def test_init_force_no_longer_strips_the_other_client(self, config_home):
+        """The same loss, reached the way a user reaches it."""
+        path = self._shared_config(config_home)
+
+        cli.main(["init", "--no-default-resolvers", "someone", "--force"])
+
+        after = yaml.safe_load(path.read_text())
+        assert {k: after.get(k) for k in self.FOREIGN_KEYS} == self.FOREIGN_KEYS
