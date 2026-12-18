@@ -57,10 +57,11 @@ def test_missing_platform_is_omitted_not_dead():
 
 
 def test_unknown_asset_is_ignored_without_raising():
-    out = classify_assets(REAL_ASSETS + [
-        {"name": "sbom.spdx.json", "size": 1024,
-         "browser_download_url": "https://example.test/sbom"}])
-    assert len(out) == 7
+    sbom = {"name": "sbom.spdx.json", "size": 1024,
+            "browser_download_url": "https://example.test/sbom"}
+    with_sbom = classify_assets(REAL_ASSETS + [sbom])
+    assert with_sbom == classify_assets(REAL_ASSETS)
+    assert "sbom.spdx.json" not in [e["filename"] for e in with_sbom]
 
 
 def test_no_assets_yields_empty_list():
@@ -83,3 +84,46 @@ def test_payload_records_the_version_it_used():
     assert payload["version"] == "0.1.0-alpha.14"
     assert payload["released"] == "2026-12-17T07:46:05Z"
     assert len(payload["platforms"]) == 7
+
+
+def test_each_entry_points_at_its_own_asset():
+    out = {e["id"]: e for e in classify_assets(REAL_ASSETS)}
+    assert out["macos-arm64"]["filename"] == "DNSMesh_0.1.0-alpha.14_aarch64.dmg"
+    assert out["macos-arm64"]["url"] == "https://example.test/dmg-arm"
+    assert out["macos-x64"]["filename"] == "DNSMesh_0.1.0-alpha.14_x64.dmg"
+    assert out["macos-x64"]["url"] == "https://example.test/dmg-x64"
+    assert out["windows-x64"]["filename"] == "DNSMesh_0.1.0-alpha.14_x64-setup.exe"
+    assert out["windows-x64"]["url"] == "https://example.test/exe"
+    assert out["linux-deb-amd64"]["filename"] == "DNSMesh_0.1.0-alpha.14_amd64.deb"
+    assert out["linux-deb-amd64"]["url"] == "https://example.test/deb-amd"
+    assert out["linux-rpm-x86_64"]["filename"] == "DNSMesh-0.1.0-alpha.14-1.x86_64.rpm"
+    assert out["linux-rpm-x86_64"]["url"] == "https://example.test/rpm-x86"
+    assert out["linux-appimage-amd64"]["filename"] == "DNSMesh_0.1.0-alpha.14_amd64.AppImage"
+    assert out["linux-appimage-amd64"]["url"] == "https://example.test/appimage-amd"
+    assert out["android"]["filename"] == "app-universal-release-debug-signed.apk"
+    assert out["android"]["url"] == "https://example.test/apk"
+
+
+def test_arm_linux_assets_are_never_offered():
+    # The ARM builds are listed in REAL_ASSETS and must stay off the page.
+    arm_urls = {
+        "https://example.test/rpm-arm",
+        "https://example.test/appimage-arm",
+        "https://example.test/deb-arm",
+    }
+    out = classify_assets(REAL_ASSETS)
+    offered = {e["url"] for e in out}
+    assert offered.isdisjoint(arm_urls)
+    for e in out:
+        assert "arm64" not in e["filename"]
+        assert "aarch64.rpm" not in e["filename"]
+        assert "aarch64.AppImage" not in e["filename"]
+
+
+def test_sizes_are_whole_megabytes_for_every_entry():
+    out = {e["id"]: e["size_mb"] for e in classify_assets(REAL_ASSETS)}
+    assert out["macos-arm64"] == 12
+    assert out["macos-x64"] == 12
+    assert out["linux-deb-amd64"] == 11
+    assert out["linux-rpm-x86_64"] == 11
+    assert out["linux-appimage-amd64"] == 85
