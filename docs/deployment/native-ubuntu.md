@@ -57,7 +57,7 @@ When to pick Docker instead:
 
 ## Prerequisites
 
-1. **Ubuntu 22.04 LTS or newer / Debian 12 or newer.**
+1. **Ubuntu 24.04 LTS or later / Debian 12 or later.**
 2. **A DNS A (and ideally AAAA) record** pointing at the machine's
    public IP. Caddy uses the HTTP-01 ACME challenge, so the hostname
    has to resolve here *before* the script runs.
