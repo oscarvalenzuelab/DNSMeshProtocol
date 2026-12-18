@@ -39,7 +39,7 @@ Idempotency: the script refuses to clobber an existing install.
 
 ## Prerequisites
 
-- Ubuntu 22.04 LTS (or newer) / Debian 12 (or newer). Other apt-based
+- Ubuntu 24.04 LTS or later / Debian 12 or later. Other apt-based
   distros work but aren't tested in CI.
 - A DNS A (and ideally AAAA) record pointing at the machine's public
   IP. Caddy uses the HTTP-01 ACME challenge, which means the hostname
