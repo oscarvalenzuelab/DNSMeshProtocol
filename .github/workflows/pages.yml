@@ -70,6 +70,29 @@ jobs:
             --out-dir docs/directory
 
       # ---------------------------------------------------------------
+      # 1b. Refresh the download links (best-effort).
+      #
+      # Asset URLs embed the release version, so they cannot be
+      # hardcoded; this step rewrites `docs/_data/downloads.yml` from
+      # the latest release on every Pages build. Failures (GitHub API
+      # down, fewer than 4 of 7 platforms resolved, …) do NOT block the
+      # docs deploy: the script writes nothing on failure, and
+      # `continue-on-error: true` lets the build proceed with whatever
+      # is committed at HEAD as the fallback. That committed copy is
+      # the last-known-good data from a prior successful refresh. Old
+      # release assets stay downloadable, so a stale page still links
+      # to working files; the page shows its version and build date.
+      # ---------------------------------------------------------------
+
+      - name: Refresh download links
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python scripts/fetch_release_assets.py \
+            --out docs/_data/downloads.yml
+
+      # ---------------------------------------------------------------
       # 2. Build + publish the Jekyll site.
       # ---------------------------------------------------------------
 

@@ -6,251 +6,10 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   {% seo %}
-  <style>
-    :root {
-      --ink: #0f172a;
-      --body: #475569;
-      --muted: #5b6b84;
-      --line: #e4e9f0;
-      --bg: #ffffff;
-      --bg-alt: #f6f9fc;
-      --blue: #2563eb;
-      --blue-dk: #1d4ed8;
-      --green: #16a34a;
-      --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-    }
-
-    * {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
-
-    body {
-      font-family: var(--font-sans);
-      background-color: var(--bg);
-      color: var(--ink);
-      font-size: 1.0625rem;
-      line-height: 1.7;
-    }
-
-    h1, h2 {
-      font-family: var(--font-sans);
-    }
-
-    h1 {
-      font-size: clamp(2.5rem, 1.4rem + 4vw, 4rem);
-      font-weight: 800;
-      letter-spacing: -0.03em;
-      line-height: 1.08;
-    }
-
-    h2 {
-      font-size: clamp(1.9rem, 1.3rem + 2.2vw, 2.75rem);
-      font-weight: 800;
-      letter-spacing: -0.02em;
-    }
-
-    .container {
-      max-width: 72rem;
-      margin-inline: auto;
-      padding-inline: 1.5rem;
-    }
-
-    section {
-      padding-block: clamp(4rem, 9vw, 7rem);
-    }
-
-    .btn-primary {
-      background-color: var(--blue);
-      color: #ffffff;
-      border-radius: 999px;
-      padding: 0.9rem 1.6rem;
-      font-weight: 600;
-      text-decoration: none;
-      display: inline-block;
-    }
-
-    .btn-ghost {
-      background-color: #fff;
-      color: var(--blue);
-      border: 1px solid var(--blue);
-      border-radius: 999px;
-      padding: 0.9rem 1.6rem;
-      font-weight: 600;
-      text-decoration: none;
-      display: inline-block;
-    }
-
-    .btn-ghost:hover {
-      background-color: var(--blue);
-      color: #ffffff;
-    }
-
-    .phone {
-      width: min(310px, 80vw);
-      margin-inline: auto;
-      border-radius: 36px;
-      border: 10px solid #10151f;
-      background: #10151f;
-      box-shadow: 0 30px 60px -20px rgba(15,23,42,0.35);
-      overflow: hidden;
-    }
-
-    .phone img {
-      display: block;
-      width: 100%;
-      height: auto;
-    }
-
-    @keyframes rise {
-      from { transform: translateY(18px) }
-      to { transform: none }
-    }
-
-    @supports (animation-timeline: view()) {
-      .reveal {
-        animation: rise linear both;
-        animation-timeline: view();
-        animation-range: entry 10% cover 28%;
-      }
-    }
-
-    @media (prefers-reduced-motion: reduce) {
-      *, *::before, *::after {
-        animation: none !important;
-        transition: none !important;
-      }
-    }
-
-    .dmp-body {
-      max-width: 44rem;
-      margin-inline: auto;
-      padding-block: 1rem;
-    }
-
-    .dmp-body h1,
-    .dmp-body h2,
-    .dmp-body h3,
-    .dmp-body h4,
-    .dmp-body h5,
-    .dmp-body h6 {
-      font-weight: 700;
-    }
-
-    .dmp-body pre,
-    .dmp-body code {
-      font-family: monospace;
-      background-color: var(--bg-alt);
-      border: 1px solid var(--line);
-      border-radius: 10px;
-      padding: 1rem;
-      overflow-x: auto;
-    }
-
-    .warning {
-      border-left: 3px solid #dc2626;
-      border-radius: 12px;
-      padding: 1rem 1.25rem;
-      background-color: rgba(220, 38, 38, 0.05);
-    }
-
-    .warning::before {
-      content: "Warning";
-      color: #dc2626;
-      font-weight: 700;
-    }
-
-    .note {
-      border-left: 3px solid #2563eb;
-      border-radius: 12px;
-      padding: 1rem 1.25rem;
-      background-color: rgba(37, 99, 235, 0.05);
-    }
-
-    .note::before {
-      content: "Note";
-      color: #2563eb;
-      font-weight: 700;
-    }
-
-    .tip {
-      border-left: 3px solid #16a34a;
-      border-radius: 12px;
-      padding: 1rem 1.25rem;
-      background-color: rgba(22, 163, 74, 0.05);
-    }
-
-    .tip::before {
-      content: "Tip";
-      color: #16a34a;
-      font-weight: 700;
-    }
-
-    /* Fix for header nav links */
-    .sticky-header nav a {
-      color: var(--ink);
-      text-decoration: none;
-      font-weight: 500;
-    }
-
-    .sticky-header nav a.btn-primary {
-      color: #ffffff;
-    }
-
-    .sticky-header nav a:hover {
-      color: var(--blue);
-    }
-
-    /* Fix for footer links */
-    footer a {
-      color: var(--blue);
-      text-decoration: none;
-    }
-
-    footer a:hover {
-      text-decoration: underline;
-    }
-
-    /* Mesh section styles */
-    .mesh { background: #0b1120; color: #e2e8f0; padding-block: clamp(4rem,9vw,6rem); }
-    .mesh h2 { color: #fff; text-align: center; }
-    .mesh-sub { color: #94a3b8; text-align: center; max-width: 42rem;
-                margin: 1rem auto 2.5rem; }
-    .mesh-stage { position: relative; }
-    #mesh-svg { width: 100%; height: auto; display: block; }
-    .mesh-status { text-align: center; color: #94a3b8; font-size: 0.875rem;
-                   margin-top: 1rem; }
-    .mesh-status a { color: #4ade80; }
-    .node-dot { fill: #22c55e; }
-    .node-halo { fill: #22c55e; opacity: 0.35; transform-origin: center;
-                 transform-box: fill-box; animation: pulse 2.6s ease-out infinite; }
-    .node-label { fill: #cbd5e1; font-size: 13px; font-family: inherit; }
-    .node-sub { fill: #64748b; font-size: 11px; font-family: inherit; }
-    .mesh-link { stroke: #1e3a5f; stroke-width: 1.4; fill: none; }
-    .mesh-grid { stroke: #15203a; stroke-width: 1; fill: none; }
-    .packet { fill: #4ade80; }
-    @keyframes pulse { 0% { transform: scale(1); opacity: 0.5 }
-                       70% { transform: scale(2.6); opacity: 0 }
-                       100% { transform: scale(2.6); opacity: 0 } }
-    @media (prefers-reduced-motion: reduce) {
-      .node-halo { animation: none; opacity: 0.3; }
-    }
-  </style>
+  {% include site-style.html %}
 </head>
 <body>
-  <header class="sticky-header">
-    <div class="container">
-      <nav style="display: flex; align-items: center; gap: 2rem;">
-        <a href="{{ site.baseurl }}/" style="font-weight: 800; color: var(--ink); text-decoration: none;">DNS Mesh</a>
-        <a href="{{ site.baseurl }}/how-it-works">How it works</a>
-        <a href="{{ site.baseurl }}/overview">Overview</a>
-        <a href="{{ site.baseurl }}/deployment">Run a node</a>
-        <a href="https://github.com/oscarvalenzuelab/DNSMeshProtocol">Source</a>
-        <a href="{{ site.baseurl }}/getting-started" class="btn-primary" style="margin-left: auto;">Get started</a>
-      </nav>
-    </div>
-  </header>
+  {% include site-header.html %}
 
 <main>
   <section class="hero">
@@ -258,9 +17,9 @@
       <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; align-items: center;">
         <div class="reveal" style="animation-delay: 0ms;">
           <h1 style="margin-bottom: 1.5rem;">Private messaging with no server to block.</h1>
-          <p style="max-width: 34rem; margin-bottom: 2rem;">DNS Mesh carries end-to-end encrypted messages inside ordinary DNS records. No company to subpoena, no app store to ask, no server to seize. It runs on infrastructure the internet already has.</p>
+          <p style="max-width: 34rem; margin-bottom: 2rem;">Download the app and send private messages that only the person you write to can read. There is no company in the middle and no server that can be blocked or shut down.</p>
           <div style="margin-block: 1.5rem;">
-            <a href="{{ site.baseurl }}/getting-started" class="btn-primary">Get started</a>
+            <a href="{{ site.baseurl }}/download" class="btn-primary">Download</a>
             <a href="{{ site.baseurl }}/how-it-works" class="btn-ghost" style="margin-inline-start: 0.75rem;">See how it works</a>
           </div>
           <p style="color: var(--muted); font-size: 0.875rem;">Free and open source. Desktop, Android and command line.</p>
@@ -321,7 +80,8 @@
           </div>
         </div>
         <div class="reveal" style="animation-delay: 120ms;">
-          <h2>Every message is signed by the sender.</h2>
+          <h2>Built on DNS, and signed by the sender.</h2>
+          <p>DNS Mesh carries end-to-end encrypted messages inside ordinary DNS records. No company to subpoena, no app store to ask, no server to seize. It runs on infrastructure the internet already has.</p>
           <p>A relay can carry your message without being trusted to say who wrote it. Each record is sender-authenticated with Ed25519 and verified on the recipient's device before a single word is shown.</p>
         </div>
       </div>
@@ -383,10 +143,12 @@
 
   <section class="cta" style="background: linear-gradient(135deg, #2563eb, #1e40af); color: #fff; text-align: center; padding-block: clamp(4rem, 9vw, 6rem);">
     <div class="container">
-      <h2 style="color: #fff;">Send your first message in five minutes.</h2>
-      <p style="color: rgba(255,255,255,0.85); max-width: 34rem; margin-inline: auto;">You need a domain you control and a terminal. The guide does the rest.</p>
-      <a href="{{ site.baseurl }}/getting-started" class="btn-primary" style="background-color: #fff; color: var(--blue); border-radius: 999px; font-weight: 700; padding: 0.95rem 2rem; margin-block: 1.5rem;">Get started</a>
+      <h2 style="color: #fff;">Download DNS Mesh and send your first message.</h2>
+      <p style="color: rgba(255,255,255,0.85); max-width: 34rem; margin-inline: auto;">Install the app for macOS, Linux, Windows or Android. No terminal needed.</p>
+      <a href="{{ site.baseurl }}/download" class="btn-primary" style="background-color: #fff; color: var(--blue); border-radius: 999px; font-weight: 700; padding: 0.95rem 2rem; margin-block: 1.5rem;">Download</a>
+      <p style="color: rgba(255,255,255,0.85);">Prefer the command line? <a href="{{ site.baseurl }}/getting-started" style="color: #fff; text-decoration: underline;">Follow the CLI guide</a>.</p>
     </div>
+  </section>
   </main>
   <footer style="background-color: #fff; border-top: 1px solid var(--line); padding-block: 2.5rem; font-size: 0.875rem; color: var(--muted); text-align: center;">
     <div class="container">

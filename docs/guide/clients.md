@@ -64,11 +64,11 @@ Pre-built installers are published on every `v*` tag at
 
 | Platform | Asset |
 |---|---|
-| macOS, Apple Silicon (and Intel via Rosetta) | `.dmg`, `.app.tar.gz` |
-| macOS, Intel | `.dmg`, `.app.tar.gz` |
+| macOS, Apple Silicon | `.dmg` |
+| macOS, Intel | `.dmg` |
 | Linux x86_64 | `.deb`, `.rpm`, `.AppImage` |
 | Linux aarch64 | `.deb`, `.rpm`, `.AppImage` |
-| Windows x86_64 | `.msi`, `.exe` |
+| Windows x86_64 | `.exe` installer |
 | Android, universal (experimental) | `.apk` (debug-signed) |
 
 {: .warning }
@@ -86,7 +86,7 @@ Gatekeeper dialog. macOS remembers the decision after that.
 
 ### Windows
 
-Download the `.msi` (preferred) or the `.exe` installer. SmartScreen
+Download the `.exe` installer. SmartScreen
 will flag the unsigned publisher — click **More info → Run anyway**.
 
 ### Linux

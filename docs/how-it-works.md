@@ -1,7 +1,7 @@
 ---
 title: How It Works
 layout: default
-nav_order: 2
+nav_order: 3
 ---
 
 # How DMP Works
