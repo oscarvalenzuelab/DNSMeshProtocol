@@ -18,7 +18,7 @@ nav_order: 2
 <p>This is early software. Don't trust it with anything that matters yet.</p>
 <p>The macOS and Windows builds are not signed with a publisher certificate, so your system will warn you the first time you open one. That warning is accurate. On a Mac, right-click the app and choose <strong>Open</strong>, then confirm. On Windows, choose <strong>More info</strong>, then <strong>Run anyway</strong>.</p>
 {% if site.data.downloads.platforms %}
-<p class="dl-version">Version {{ site.data.downloads.version }}, built {{ site.data.downloads.released | date: "%-d %B %Y" }}. <a href="{{ site.data.downloads.release_url }}">Release notes</a></p>
+<p class="dl-version">{% if site.data.downloads.version %}Version {{ site.data.downloads.version }}{% endif %}{% if site.data.downloads.version and site.data.downloads.released %}, {% endif %}{% if site.data.downloads.released %}built {{ site.data.downloads.released | date: "%-d %B %Y" }}{% endif %}{% if site.data.downloads.version or site.data.downloads.released %}. {% endif %}{% if site.data.downloads.release_url %}<a href="{{ site.data.downloads.release_url }}">Release notes</a>{% endif %}</p>
 <ul class="dl-list">
 {% for p in site.data.downloads.platforms %}
   <li class="dl-item">
