@@ -234,6 +234,11 @@ class CLIConfig:
                 f"no config at {path} — run `dnsmesh init <username>` first"
             )
         data = yaml.safe_load(path.read_text()) or {}
+        if reason := _foreign_config_reason(path):
+            raise ForeignConfigError(
+                f"refusing to read {path.parent}: {reason}. Use --config-home "
+                "(or DMP_CONFIG_HOME) to point this CLI at a directory of its own."
+            )
         raw_contacts = data.get("contacts", {}) or {}
         contacts: Dict[str, Dict[str, str]] = {}
         for name, value in raw_contacts.items():
@@ -324,6 +329,71 @@ class CLIConfig:
             os.chmod(path, 0o600)
         except OSError:
             pass
+
+
+# The Rust CLI (dnsmesh-rs) and the Tauri desktop app keep their state in the
+# same ~/.dmp as this CLI and agree with it on nothing. Measured 2026-12-18:
+# the two sets of top-level config keys do not overlap at all. This CLI writes
+# 34 keys led by `username`; theirs are these four, with the identity itself in
+# a SQLCipher-encrypted `dmp-rs.sqlite` beside the config. Those keys are the
+# only thing pointing at that database and the identity keys exist nowhere
+# else, so overwriting their config destroys the identity.
+_FOREIGN_CONFIG_KEYS = ("publish", "kdf_salt_base64", "verifier_spk_hex", "claim_via")
+_FOREIGN_DB_FILENAME = "dmp-rs.sqlite"
+
+
+class ForeignConfigError(RuntimeError):
+    """The config dir holds another DNS Mesh implementation's state, not ours."""
+
+
+def _foreign_config_reason(path: Path) -> Optional[str]:
+    """Say why `path` belongs to the Rust CLI / desktop app, or None if it is ours.
+
+    `username` is the discriminator, deliberately, and `kdf_salt` is not: a
+    config written before the kdf_salt field existed legitimately has no salt
+    and falls back to the library default (see `_make_client`), so keying on the
+    salt would refuse working installs. Every config this CLI writes carries
+    `username`; theirs carries none, keeping the name in `identities/index.yaml`.
+    """
+    data: object = None
+    if path.exists():
+        try:
+            data = yaml.safe_load(path.read_text())
+        except yaml.YAMLError:
+            # Unparseable: say nothing about ownership from the contents, but
+            # the sibling database below still decides.
+            data = None
+    if isinstance(data, dict) and data.get("username"):
+        return None
+
+    sibling = path.parent / _FOREIGN_DB_FILENAME
+    if sibling.exists():
+        return (
+            f"{sibling} is here, so this directory belongs to the dnsmesh-app "
+            "desktop client or the Rust CLI. That database is encrypted and "
+            "holds the only copy of its identity keys"
+        )
+    if isinstance(data, dict):
+        found = [key for key in _FOREIGN_CONFIG_KEYS if key in data]
+        if found:
+            return (
+                f"{path} carries {', '.join(found)} and no username, which is "
+                "the dnsmesh-app desktop client / Rust CLI config format, not "
+                "this CLI's"
+            )
+    return None
+
+
+def _refuse_foreign_config(path: Path) -> None:
+    """Exit rather than read or overwrite another implementation's config."""
+    reason = _foreign_config_reason(path)
+    if reason:
+        _die(
+            1,
+            f"refusing to touch {path.parent}: {reason}. "
+            "Use --config-home (or DMP_CONFIG_HOME) to point this CLI at a "
+            "directory of its own.",
+        )
 
 
 def _config_path() -> Path:
@@ -1648,6 +1718,11 @@ def _die(code: int, msg: str) -> None:
 
 def cmd_init(args: argparse.Namespace) -> int:
     path = _config_path()
+    # Before --force, never after it: --force means "replace my config", never
+    # "replace a different program's". Measured 2026-12-18, `init --force`
+    # against a desktop-app layout rewrote config.yaml 385 -> 822 bytes and
+    # left dmp-rs.sqlite orphaned, which loses the identity for good.
+    _refuse_foreign_config(path)
     if path.exists() and not args.force:
         _die(1, f"config already exists at {path} (use --force to overwrite)")
 
@@ -5447,7 +5522,13 @@ def main(argv: Optional[list[str]] = None) -> int:
             os.environ["DMP_TOKENS_HOME"] = str(Path(args.config_home) / "tokens")
     if getattr(args, "tokens_home", None):
         os.environ["DMP_TOKENS_HOME"] = args.tokens_home
-    return args.func(args)
+    try:
+        return args.func(args)
+    except ForeignConfigError as exc:
+        # Narrow on purpose: this catches only the guard's own refusal, so no
+        # other error is turned into a tidy message that hides a real fault.
+        print(f"dnsmesh: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

@@ -1,0 +1,184 @@
+"""The CLI must refuse a config belonging to the Rust CLI / desktop app.
+
+Both implementations write ``~/.dmp/config.yaml``. Measured 2026-12-18, the
+two key sets do not overlap at all: this CLI writes 34 top-level keys led by
+``username``; the Rust CLI and the Tauri desktop app write four — ``publish``,
+``kdf_salt_base64``, ``verifier_spk_hex`` and ``claim_via`` — and keep the
+identity itself in a SQLCipher-encrypted ``dmp-rs.sqlite`` beside it.
+
+Two failures followed, both silent:
+
+* ``init --force`` overwrote the other implementation's config and orphaned its
+  database. Those keys are the only thing pointing at it, and the identity keys
+  exist nowhere else, so that is unrecoverable.
+* ``identity show`` did not error. It derived keys from the given passphrase
+  against an absent ``kdf_salt`` and printed a confident identity belonging to
+  nobody.
+
+The fixtures below are the real on-disk shapes, with key material replaced by
+obvious placeholders; the structure is copied verbatim rather than imagined,
+because a fixture built from the guard's own idea of the format cannot test
+whether the guard recognises the real thing.
+"""
+
+from __future__ import annotations
+
+import sqlite3
+
+import pytest
+import yaml
+
+from dmp import cli
+
+# Verbatim structure of ~/.dmp/identities/<user>/config.yaml as written by the
+# desktop app (dnsmesh-app 0.1.0-alpha.14). Values are placeholders.
+APP_CONFIG = """\
+publish:
+  zone: dmp.example.test
+  server: example.test:53
+  tsig_key_name: someone-0000-0000.dmp.example.test.
+  tsig_algorithm: hmac-sha256
+  tsig_secret_path: /home/someone/.dmp/identities/someone/tsig.key
+kdf_salt_base64: AAAAAAAAAAAAAAAAAAAAAA==
+verifier_spk_hex: 00000000000000000000000000000000000000000000000000000000000000ff
+claim_via:
+- dmp.other.test
+"""
+
+
+def _write(home, name, text):
+    home.mkdir(parents=True, exist_ok=True)
+    path = home / name
+    path.write_text(text)
+    return path
+
+
+class TestAForeignConfigIsRefused:
+    def test_the_app_config_is_refused_rather_than_misread_as_an_identity(
+        self, config_home, monkeypatch, capsys
+    ):
+        """`identity show` must refuse, not print somebody else's identity.
+
+        The bug was not a crash. It printed a well-formed public_key,
+        signing_public_key and user_id derived from the supplied passphrase
+        against an absent salt. So asserting "it failed" is not enough: the
+        test also pins that no identity field reached stdout, which is the
+        thing a user would have believed.
+        """
+        _write(config_home, "config.yaml", APP_CONFIG)
+        monkeypatch.setenv("DMP_PASSPHRASE", "whatever-the-user-types")
+
+        rc = cli.main(["identity", "show"])
+        out = capsys.readouterr()
+
+        assert rc != 0
+        # Names what it found and where, so the user can act on it.
+        assert "config.yaml" in out.err
+        assert "dnsmesh-app" in out.err or "Rust" in out.err or "desktop" in out.err
+        # The failure this guard exists to stop: a confident wrong identity.
+        for leaked in ("public_key", "signing_public_key", "user_id"):
+            assert leaked not in out.out
+
+    def test_a_sibling_rust_database_alone_is_enough_to_refuse(
+        self, config_home, monkeypatch, capsys
+    ):
+        """An encrypted database beside a config we cannot parse is the signal.
+
+        The Rust CLI's flat layout is config.yaml + dmp-rs.sqlite. Even if the
+        config were empty or hand-edited, destroying it strands the database,
+        so the database's presence refuses on its own.
+        """
+        _write(config_home, "config.yaml", "{}\n")
+        (config_home / "dmp-rs.sqlite").write_bytes(b"\x33\x71\x66\xf5not-a-plain-db")
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+
+        rc = cli.main(["identity", "show"])
+        out = capsys.readouterr()
+
+        assert rc != 0
+        assert "dmp-rs.sqlite" in out.err
+
+
+class TestInitForceCannotDestroyIt:
+    def test_force_overwrites_our_own_config(self, config_home, capsys):
+        """Control: --force must still do its job on a config of ours.
+
+        Without this, the refusal test below would pass for a build where
+        --force never overwrites anything, which is the opposite defect.
+        """
+        cli.main(["init", "--no-default-resolvers", "alice", "--domain", "a.test"])
+        first = (config_home / "config.yaml").read_bytes()
+
+        cli.main(
+            ["init", "--no-default-resolvers", "bob", "--domain", "b.test", "--force"]
+        )
+        second = (config_home / "config.yaml").read_bytes()
+
+        assert first != second
+        assert yaml.safe_load(second)["username"] == "bob"
+
+    def test_force_refuses_a_foreign_config_and_changes_nothing_on_disk(
+        self, config_home, capsys
+    ):
+        """--force means "replace my config", never "replace a different program's"."""
+        path = _write(config_home, "config.yaml", APP_CONFIG)
+        before = path.read_bytes()
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "init",
+                    "--no-default-resolvers",
+                    "someone",
+                    "--domain",
+                    "x.test",
+                    "--force",
+                ]
+            )
+
+        assert exc.value.code != 0
+        # Byte-identical, not merely "still a file" or "still parses".
+        assert path.read_bytes() == before
+        assert "config.yaml" in capsys.readouterr().err
+
+
+class TestOurOwnConfigsStillLoad:
+    def test_a_legacy_config_without_kdf_salt_still_loads(self, config_home):
+        """A config predating the kdf_salt field must keep working.
+
+        dmp/cli.py falls back to the library default salt when kdf_salt is
+        absent, explicitly for configs written before the field existed.
+        Refusing those would break more installs than the bug being fixed, so
+        this pins the back-compat rather than assuming the guard preserved it.
+
+        Asserts the values that came back, not merely that nothing raised: a
+        load that failed for an unrelated reason would satisfy "no exception".
+        """
+        _write(
+            config_home,
+            "config.yaml",
+            yaml.safe_dump({"username": "oldtimer", "domain": "legacy.test"}),
+        )
+
+        cfg = cli.CLIConfig.load(config_home / "config.yaml")
+
+        assert cfg.username == "oldtimer"
+        assert cfg.domain == "legacy.test"
+        assert cfg.kdf_salt == ""
+
+    def test_a_current_config_loads(self, config_home):
+        cli.main(["init", "--no-default-resolvers", "carol", "--domain", "c.test"])
+
+        cfg = cli.CLIConfig.load(config_home / "config.yaml")
+
+        assert cfg.username == "carol"
+        assert cfg.domain == "c.test"
+        assert cfg.kdf_salt != ""
+
+
+@pytest.fixture
+def config_home(tmp_path, monkeypatch):
+    home = tmp_path / "dmp-home"
+    monkeypatch.setenv("DMP_CONFIG_HOME", str(home))
+    monkeypatch.setenv("DMP_TOKENS_HOME", str(tmp_path / "tokens"))
+    return home
