@@ -384,6 +384,18 @@ class CLIConfig:
 # holds the only copy of its identity's prekeys, and the config beside it is
 # the only thing naming it.
 _FOREIGN_CONFIG_KEYS = ("publish", "kdf_salt_base64", "verifier_spk_hex", "claim_via")
+# Every key the Rust CLI (crates/dnsmesh-cli/src/config.rs) or the desktop app
+# writes and this CLI never does. Our resolver list is `dns_resolvers`, so
+# `resolvers` is theirs. A save preserves these; `init` refuses over them.
+_RUST_ONLY_CONFIG_KEYS = (
+    "db_path",
+    "resolvers",
+    "publish",
+    "cloudflare",
+    "kdf_salt_base64",
+    "verifier_spk_hex",
+    "claim_via",
+)
 _FOREIGN_DB_FILENAME = "dmp-rs.sqlite"
 # The desktop app's multi-identity layout: ~/.dmp/identities/index.yaml holds
 # `active:` and the identity list, with one directory per identity beside it.
@@ -397,26 +409,31 @@ class ForeignConfigError(RuntimeError):
     """The config dir holds another DNS Mesh implementation's state, not ours."""
 
 
+def _read_config_mapping(path: Path) -> Optional[dict]:
+    """The parsed config if it is a mapping, else None (absent or unparseable)."""
+    if not path.exists():
+        return None
+    try:
+        data = yaml.safe_load(path.read_text())
+    except yaml.YAMLError:
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def _foreign_config_reason(path: Path) -> Optional[str]:
     """Say why `path` belongs to the Rust CLI / desktop app, or None if it is ours.
 
-    `username` is the discriminator, deliberately, and `kdf_salt` is not: a
+    The other client's files beside the config decide first, even over a
+    `username`: the Rust CLI writes a username too, and its default store is a
+    dmp-rs.sqlite in this same directory. This CLI never creates either file, so
+    no config of ours, salted or not, has them beside it.
+
+    Absent those, `username` is the discriminator and `kdf_salt` is not: a
     config written before the kdf_salt field existed legitimately has no salt
     and falls back to the library default (see `_make_client`), so keying on the
-    salt would refuse working installs. Every config this CLI writes carries
-    `username`; theirs carries none, keeping the name in `identities/index.yaml`.
+    salt would refuse working installs. The desktop app's config carries no
+    username, keeping the name in `identities/index.yaml`.
     """
-    data: object = None
-    if path.exists():
-        try:
-            data = yaml.safe_load(path.read_text())
-        except yaml.YAMLError:
-            # Unparseable: say nothing about ownership from the contents, but
-            # the sibling database below still decides.
-            data = None
-    if isinstance(data, dict) and data.get("username"):
-        return None
-
     index = path.parent.joinpath(*_FOREIGN_INDEX_RELPATH)
     if index.exists():
         return (
@@ -432,7 +449,9 @@ def _foreign_config_reason(path: Path) -> Optional[str]:
             "desktop client or the Rust CLI. That database is encrypted and "
             "holds the only copy of its identity keys"
         )
-    if isinstance(data, dict):
+
+    data = _read_config_mapping(path)
+    if data is not None and not data.get("username"):
         found = [key for key in _FOREIGN_CONFIG_KEYS if key in data]
         if found:
             return (
@@ -443,27 +462,51 @@ def _foreign_config_reason(path: Path) -> Optional[str]:
     return None
 
 
-def _other_client_store_reason(path: Path) -> Optional[str]:
-    """Say why another client's identity store sits beside `path`, or None.
+def _rust_db_path(data: dict, config_home: Path) -> Optional[Path]:
+    """Where the Rust CLI would open its store, resolved the way config.rs does."""
+    raw = data.get("db_path")
+    if not isinstance(raw, str) or not raw:
+        return None
+    if raw == "~" or raw.startswith("~/"):
+        return Path(raw).expanduser()
+    candidate = Path(raw)
+    return candidate if candidate.is_absolute() else config_home / candidate
 
-    Deliberately ignores `username`. `_foreign_config_reason` asks "can this CLI
-    read this config", and a config carrying a username is readable — the Rust
-    CLI shares one with us by design. This asks the narrower question "may this
-    CLI mint a new identity in this directory", and the answer is no wherever an
-    encrypted store is already keyed to the old one. Measured 2026-12-18:
-    `init --force` on a Rust-CLI home replaced `kdf_salt` with fresh random
-    bytes and reset `domain`, leaving every unmodelled key in place. The file
-    looked untouched and the passphrase derived a different identity.
+
+def _other_client_store_reason(path: Path) -> Optional[str]:
+    """Say why another client's identity sits behind `path`, or None.
+
+    Unlike `_foreign_config_reason`, this ignores
+    `username`. That check asks "can this CLI read this config", and the Rust
+    CLI shares `username`, `domain` and `kdf_salt` with us by design. This asks
+    "may this CLI mint a new identity here", and the answer is no wherever the
+    config is the Rust CLI's. Measured 2026-12-18: `init --force` on a Rust-CLI
+    home replaced `kdf_salt` with fresh random bytes and reset `domain`, leaving
+    every unmodelled key in place, so the file looked untouched while the
+    passphrase derived a different identity.
+
+    The Rust CLI keeps its store wherever `db_path` points, not necessarily
+    beside the config, so a sibling-file check alone misses it. Any key only
+    the other client writes is therefore enough on its own, and an existing
+    store at `db_path` is named so the user can see what was protected.
     """
-    for candidate in (
-        path.parent / _FOREIGN_DB_FILENAME,
-        path.parent.joinpath(*_FOREIGN_INDEX_RELPATH),
-    ):
-        if candidate.exists():
-            return (
-                f"{candidate} is here, so an identity already exists in this "
-                "directory and this command would mint a new one over it"
-            )
+    data = _read_config_mapping(path)
+    if data is None:
+        return None
+    db = _rust_db_path(data, path.parent)
+    if db is not None and db.exists():
+        return (
+            f"{path} has db_path pointing at {db}, an existing Rust CLI store "
+            "keyed to this identity, and this command would mint a new one "
+            "over it"
+        )
+    found = [key for key in _RUST_ONLY_CONFIG_KEYS if key in data]
+    if found:
+        return (
+            f"{path} carries {', '.join(found)}, which only the Rust CLI or the "
+            "dnsmesh-app desktop client writes, and this command would mint a "
+            "new identity over theirs"
+        )
     return None
 
 

@@ -247,6 +247,12 @@ class TestASaveDoesNotStripWhatWeDoNotModel:
         "publish": {"zone": "a.test", "server": "ns.a.test:53"},
         "cloudflare": {"zone_id": "deadbeef"},
     }
+    # Written by the desktop app's per-identity config, never by this CLI.
+    APP_KEYS = {
+        "kdf_salt_base64": "AAAAAAAAAAAAAAAAAAAAAA==",
+        "verifier_spk_hex": "00" * 32,
+        "claim_via": ["dmp.other.test"],
+    }
 
     def _shared_config(self, config_home):
         config_home.mkdir(parents=True, exist_ok=True)
@@ -286,25 +292,48 @@ class TestASaveDoesNotStripWhatWeDoNotModel:
         assert after["username"] == "renamed"
         assert after["db_path"] == self.FOREIGN_KEYS["db_path"]
 
-    def test_init_force_no_longer_strips_the_other_client(self, config_home):
-        """The same loss, reached the way a user reaches it."""
-        path = self._shared_config(config_home)
+    @pytest.mark.parametrize("key", sorted(FOREIGN_KEYS | APP_KEYS))
+    def test_init_force_refuses_a_config_carrying_a_rust_only_key(
+        self, config_home, key, capsys
+    ):
+        """`init --force` must not mint over a config the Rust CLI wrote.
 
-        cli.main(
-            [
-                "init",
-                "--no-default-resolvers",
-                "someone",
-                "--domain",
-                "b.test",
-                "--force",
-            ]
+        A save keeps these keys, but `init` replaces `kdf_salt` and `domain`,
+        and the Rust CLI's identity lives wherever `db_path` points rather than
+        beside this file. So any one key only the Rust client writes makes the
+        directory the other client's, and --force does not override that. Each
+        key alone, so a guard that knew only some of them fails here.
+        """
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "username": "someone",
+                    "domain": "a.test",
+                    "kdf_salt": "ab" * 32,
+                    key: (self.FOREIGN_KEYS | self.APP_KEYS)[key],
+                }
+            )
         )
+        before = path.read_bytes()
 
-        after = yaml.safe_load(path.read_text())
-        assert {k: after.get(k) for k in self.FOREIGN_KEYS} == self.FOREIGN_KEYS
-        # Control: this passes for an init that wrote nothing at all without it.
-        assert after["domain"] == "b.test"
+        with pytest.raises(SystemExit) as exc:
+            cli.main(
+                [
+                    "init",
+                    "--no-default-resolvers",
+                    "someone",
+                    "--domain",
+                    "b.test",
+                    "--force",
+                ]
+            )
+
+        assert exc.value.code != 0
+        # Byte-identical: a new kdf_salt is invisible in a "still parses" check.
+        assert path.read_bytes() == before
+        assert key in capsys.readouterr().err
 
 
 class TestInitWillNotMintOverAnExistingIdentity:
@@ -359,13 +388,51 @@ class TestInitWillNotMintOverAnExistingIdentity:
         assert after["kdf_salt"] == "ab" * 32
         assert after["domain"] == "dmp.example.test"
 
-    def test_without_a_store_init_still_works(self, config_home):
-        """Control: the refusal must key on the store, not on any config of theirs.
+    def test_a_db_path_pointing_at_an_existing_store_is_named(
+        self, config_home, tmp_path, capsys
+    ):
+        """The Rust CLI keeps its store wherever `db_path` says, not beside us.
 
-        Without this, the two tests above would pass for a build where `init`
+        So the sibling check alone passes this home, and `init --force` used to
+        replace `kdf_salt` while the encrypted store sat in another directory.
+        """
+        store = tmp_path / "elsewhere" / "dmp-rs.sqlite"
+        store.parent.mkdir()
+        store.write_bytes(b"\x33\x71encrypted")
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {
+                    "username": "someone",
+                    "domain": "a.test",
+                    "kdf_salt": "ab" * 32,
+                    "db_path": str(store),
+                }
+            )
+        )
+        before = path.read_bytes()
+
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["init", "--no-default-resolvers", "someone", "--force"])
+
+        assert exc.value.code != 0
+        assert path.read_bytes() == before
+        assert str(store) in capsys.readouterr().err
+
+    def test_without_a_store_or_rust_keys_init_still_works(self, config_home):
+        """Control: the refusal must key on the other client, not on any config.
+
+        Without this, the tests above would pass for a build where `init`
         refuses every existing config, which breaks `--force` entirely.
         """
-        path = self._rust_cli_home(config_home, with_store=False)
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {"username": "someone", "domain": "a.test", "kdf_salt": "ab" * 32}
+            )
+        )
 
         rc = cli.main(
             [
@@ -380,6 +447,59 @@ class TestInitWillNotMintOverAnExistingIdentity:
 
         assert rc == 0
         assert yaml.safe_load(path.read_text())["domain"] == "b.test"
+
+
+class TestAUsernameDoesNotOutweighTheOtherClientsStore:
+    """A sibling dmp-rs.sqlite or identities/index.yaml is the other client's.
+
+    `username` used to settle ownership before either was looked at, so a Rust
+    CLI home (which writes a username) with its default store beside the
+    config was read as ours. Configs this CLI wrote before `kdf_salt` existed
+    never have either file beside them, so they are unaffected; the legacy
+    test above and the control below pin that.
+    """
+
+    def _ours_with_username(self, config_home):
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(yaml.safe_dump({"username": "someone", "domain": "a.test"}))
+        return path
+
+    def test_a_sibling_store_refuses_a_config_with_a_username(
+        self, config_home, monkeypatch, capsys
+    ):
+        self._ours_with_username(config_home)
+        (config_home / "dmp-rs.sqlite").write_bytes(b"\x33\x71encrypted")
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+
+        rc = cli.main(["identity", "show"])
+        out = capsys.readouterr()
+
+        assert rc != 0
+        assert "dmp-rs.sqlite" in out.err
+        for leaked in ("public_key", "signing_public_key", "user_id"):
+            assert leaked not in out.out
+
+    def test_an_identities_index_refuses_a_config_with_a_username(self, config_home):
+        path = self._ours_with_username(config_home)
+        (config_home / "identities").mkdir()
+        (config_home / "identities" / "index.yaml").write_text("active: someone\n")
+
+        with pytest.raises(cli.ForeignConfigError, match="index.yaml"):
+            cli.CLIConfig.load(path)
+
+    def test_an_old_salt_less_config_with_no_store_still_works(
+        self, config_home, monkeypatch, capsys
+    ):
+        """Control: the legacy shape, run through a real command, not just load()."""
+        self._ours_with_username(config_home)
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+
+        rc = cli.main(["identity", "show"])
+        out = capsys.readouterr()
+
+        assert rc == 0, out.err
+        assert "user_id" in out.out
 
 
 class TestAnAbsentKeyIsNotAnEmptyOne:
