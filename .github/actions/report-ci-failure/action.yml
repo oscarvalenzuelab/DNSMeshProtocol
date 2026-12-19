@@ -61,6 +61,17 @@ inputs:
       matters more than filing it tidily.
     required: false
     default: bug,P2
+  comment-while-failing:
+    description: >
+      "true" (the default) comments on the open issue on every failing run.
+      "false" opens the issue on the first failure and then stays quiet while
+      the workflow keeps failing: later red runs only move the run marker in
+      the issue body, which notifies nobody. Recovery is reported either way,
+      once, when a green run closes the issue. Use "false" for a workflow whose
+      cron fires several times a day, where a comment per run would post many
+      comments a day during one outage and teach everyone to ignore the label.
+    required: false
+    default: "true"
 
 runs:
   using: composite
@@ -73,6 +84,7 @@ runs:
         WORKFLOW_REF: ${{ inputs.workflow-ref }}
         LABEL: ${{ inputs.label }}
         TRIAGE_LABELS: ${{ inputs.triage-labels }}
+        COMMENT_WHILE_FAILING: ${{ inputs.comment-while-failing }}
         GH_TOKEN: ${{ inputs.token }}
         REPO: ${{ github.repository }}
         RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -83,6 +95,16 @@ runs:
         set -euo pipefail
 
         LIST_LIMIT=100
+
+        # Exact values only. Anything else is a typo in the caller, and guessing
+        # either way is wrong: guessing "true" floods, guessing "false" hides.
+        case "${COMMENT_WHILE_FAILING:-}" in
+          true|false) ;;
+          *)
+            echo "::error::comment-while-failing must be \"true\" or \"false\"" \
+                 "(got '${COMMENT_WHILE_FAILING:-}')."
+            exit 1 ;;
+        esac
 
         # Create the marker label if it is missing. An earlier version relied on
         # it existing and described a deleted label as "failing loudly" — but
@@ -309,9 +331,9 @@ runs:
             "either: it is how this issue is found, so without it the next green run" \
             "cannot close this and the next red one opens a second." \
             "" \
-            "**Who is affected and why now:** reason 3. A weekly job's failure is" \
-            "invisible for a week at a time; the failure that produced this mechanism" \
-            "went six runs and four weeks before a manual sweep found it, and by then it" \
+            "**Who is affected and why now:** reason 3. This job runs unattended," \
+            "so its failure is invisible until somebody happens to look; the failure" \
+            "that produced this mechanism went six runs and four weeks before a manual sweep found it, and by then it" \
             "had taken the dependency audit down with it." \
             "" \
             "<sub>Filed by \`.github/actions/report-ci-failure\` for \`${wf_file}\`.</sub>")
@@ -322,8 +344,16 @@ runs:
             # closes all of them. "Oldest" needs the sort above: the listing
             # arrives newest-first, so an unsorted `head -n 1` is the newest.
             first=$(printf '%s\n' "$existing" | head -n 1)
-            gh issue comment "$first" --repo "$REPO" --body "$body"
-            echo "commented on #${first}"
+            if [ "$COMMENT_WHILE_FAILING" = true ]; then
+              gh issue comment "$first" --repo "$REPO" --body "$body"
+              echo "commented on #${first}"
+            else
+              # The open issue already says "currently red"; another comment per
+              # run says nothing new. The body edit below still records this run,
+              # so an older green run cannot close the issue under it.
+              echo "::notice::#${first} is already open for ${wf_file} and" \
+                   "comment-while-failing is false, so this failure adds no comment."
+            fi
             # Advance the recorded run number — forwards only, except that
             # read-then-edit is not atomic: two red runs reading the same marker
             # inside the same window can still land out of order. Overwriting it
