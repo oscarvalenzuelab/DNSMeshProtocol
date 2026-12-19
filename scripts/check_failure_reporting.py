@@ -47,13 +47,25 @@ ACTION = "./.github/actions/report-ci-failure"
 # exemption nobody is reminded of is how a list of things that need doing turns
 # into a list nobody reads. Adding an entry here has to happen in a diff, with
 # a sentence, and it is never the quiet option.
-EXEMPT = {
-    "pages.yml": (
-        "runs every 30 minutes, so a reporter that comments once per failing "
-        "run would post dozens of comments a day and train everyone to ignore "
-        "the label. Needs a rate-limited shape before it gets one — see #179."
-    ),
-}
+#
+# Empty now. `pages.yml` was the one entry, exempted because its 30-minute cron
+# would have posted a comment per failing run. It has a reporter since #179 that
+# passes `comment-while-failing: "false"`, so an outage files one issue and one
+# recovery comment however many runs it spans.
+EXEMPT: dict[str, str] = {}
+
+# What a pass from this script does NOT establish, printed on every successful
+# run for the same reason the exemptions are: a limit nobody is reminded of
+# reads as coverage.
+NOT_CHECKED = (
+    "whether an `if:` that looks wired can actually be true at run time",
+    "steps that swallow their own failure (`|| true`, step-level "
+    "`continue-on-error`), which make their job report success",
+    "whether a frequently scheduled reporter passes "
+    "`comment-while-failing: \"false\"`; how many comments an outage costs is "
+    "left to the workflow",
+)
+
 
 # PyYAML resolves the bare key `on:` to the boolean True (YAML 1.1 treats it as
 # a truthy keyword), so a workflow's trigger block is not under the string
@@ -452,6 +464,8 @@ def main() -> int:
             )
     if stale or spent:
         return 1
+    for limit in NOT_CHECKED:
+        print(f"  not checked: {limit}")
     return 0
 
 

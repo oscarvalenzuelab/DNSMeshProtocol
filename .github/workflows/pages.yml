@@ -128,3 +128,51 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@v5
+
+  report:
+    name: report an unattended failure
+    needs: [build, deploy]
+    # Which failures count. This job files when `build` or `deploy` fails or is
+    # cancelled: the site did not get published. `build` is watched as well as
+    # `deploy` because a failed build leaves `deploy` SKIPPED, and a skipped job
+    # does not count as a failure. A failure installing the aggregator's
+    # dependencies also counts, because that step is not best-effort and stops
+    # the build.
+    #
+    # Which do not. The directory-feed and download-link refreshes are
+    # best-effort by design: each sets `continue-on-error: true` on its STEP, so
+    # its failure leaves `build` green and the committed copy is served as the
+    # last-known-good fallback. Those steps keep that behaviour and are
+    # deliberately not reported here; a stale feed is not a broken site. Do not
+    # move `continue-on-error` up to the job: the job's result would then read
+    # `success` even when the deploy failed, and this reporter would file
+    # nothing.
+    #
+    # Cadence. The cron fires every 30 minutes (GitHub runs it every few hours in
+    # practice), so `comment-while-failing: false`: the first failing run opens
+    # one issue, later failing runs add nothing to it, and the first green run
+    # on the default branch closes it with one comment. A push to main is
+    # included because nobody watches that run either once the pull request has
+    # merged; `workflow_dispatch` is how to exercise this by hand.
+    if: >-
+      always() &&
+      (github.event_name == 'schedule' || github.event_name == 'push' ||
+       github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-latest
+    # Not serialised with a job-level `concurrency:`; see the note beside the
+    # reporter job in lockfile-refresh.yml for why a duplicate is the safer side.
+    permissions:
+      # Only what this job needs. `contents: read` keeps `actions/checkout`
+      # working, because naming a block sets every unlisted scope to `none`.
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/report-ci-failure
+        with:
+          needs: ${{ toJSON(needs) }}
+          workflow: ${{ github.workflow }}
+          workflow-ref: ${{ github.workflow_ref }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          comment-while-failing: "false"
