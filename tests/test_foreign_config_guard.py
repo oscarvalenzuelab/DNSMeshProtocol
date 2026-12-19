@@ -550,3 +550,214 @@ class TestAnAbsentKeyIsNotAnEmptyOne:
         assert written["cluster_base_domain"] == ""
         assert written["cluster_enabled"] is False
         assert "http_token" in written
+
+
+def _run(argv):
+    """Exit code of a CLI run, whether it returned or called sys.exit.
+
+    Only SystemExit is caught. Anything else escapes and fails the test, which
+    is the point for the malformed-config cases: a traceback is the bug.
+    """
+    try:
+        return cli.main(argv)
+    except SystemExit as exc:
+        return exc.code
+
+
+def _app_layout(config_home):
+    (config_home / "identities" / "someone").mkdir(parents=True)
+    (config_home / "identities" / "index.yaml").write_text(
+        "active: someone\nidentities:\n- username: someone\n  domain: a.test\n"
+    )
+
+
+class _OneResolver:
+    @classmethod
+    def discover(cls, hosts, timeout=None):
+        return cls()
+
+    def snapshot(self):
+        return [{"host": "9.9.9.9"}]
+
+
+# Every command that tested `path.exists()` itself before loading, so never
+# reached the ownership check inside `CLIConfig.load`.
+SELF_CHECKING_COMMANDS = [
+    ["resolvers", "list"],
+    ["resolvers", "discover", "--save"],
+    ["cluster", "pin", "00" * 32, "mesh.example.test"],
+    ["cluster", "enable"],
+    ["cluster", "disable"],
+    ["cluster", "fetch"],
+    ["cluster", "status"],
+    ["bootstrap", "pin", "example.test", "00" * 32],
+    ["bootstrap", "fetch"],
+    ["bootstrap", "discover", "alice@example.test"],
+]
+
+
+class TestEveryNoConfigCheckAsksWhoseDirectoryItIsFirst:
+    """The app's layout has no config.yaml, so "no config" is the wrong answer.
+
+    These commands checked `path.exists()` on their own and printed "run
+    `dnsmesh init`" before `CLIConfig.load` could refuse. Following that advice
+    is how a split-brain ~/.dmp gets made.
+    """
+
+    @pytest.mark.parametrize(
+        "argv", SELF_CHECKING_COMMANDS, ids=lambda a: " ".join(a[:2])
+    )
+    def test_the_app_layout_gets_the_ownership_refusal(
+        self, config_home, argv, monkeypatch, capsys
+    ):
+        _app_layout(config_home)
+        monkeypatch.setattr(cli, "ResolverPool", _OneResolver)
+
+        rc = _run(argv)
+        err = capsys.readouterr().err
+
+        assert rc != 0
+        assert "index.yaml" in err
+        assert "dnsmesh init" not in err
+        assert not (config_home / "config.yaml").exists()
+
+    def test_an_absent_config_still_says_run_init(self, config_home, capsys):
+        """Control: with nobody's state here, init is still the right advice."""
+        rc = _run(["cluster", "status"])
+
+        assert rc == 1
+        assert "dnsmesh init" in capsys.readouterr().err
+
+    def test_our_own_config_still_reaches_these_commands(self, config_home, capsys):
+        """Control: the refusal must key on the other client, not on any config."""
+        cli.main(["init", "--no-default-resolvers", "alice", "--domain", "a.test"])
+
+        assert _run(["cluster", "disable"]) == 0
+        assert _run(["resolvers", "list"]) == 0
+
+
+class TestEveryCommandRefusesARustCliConfig:
+    """`init` already refuses these; every other command read them as ours.
+
+    A Rust CLI home has a `username`, so the cannot-read-this check passed it,
+    and its store lives wherever `db_path` points rather than beside the config,
+    so the sibling check passed it too. Measured: `identity show` exited 0,
+    wrote verify_pubkey into the Rust config and created prekeys.db and
+    intros.db beside it.
+    """
+
+    RUST_KEYS = {
+        "resolvers": ["9.9.9.9"],
+        "publish": {"zone": "a.test", "server": "ns.a.test:53"},
+        "cloudflare": {"zone_id": "deadbeef"},
+        "kdf_salt_base64": "AAAAAAAAAAAAAAAAAAAAAA==",
+        "verifier_spk_hex": "00" * 32,
+        "claim_via": ["dmp.other.test"],
+    }
+
+    def _rust_home(self, config_home, tmp_path, extra):
+        store = tmp_path / "elsewhere" / "dmp-rs.sqlite"
+        store.parent.mkdir(exist_ok=True)
+        store.write_bytes(b"\x33\x71encrypted")
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        path.write_text(
+            yaml.safe_dump(
+                {"username": "someone", "domain": "a.test", "kdf_salt": "ab" * 32}
+                | extra
+            )
+        )
+        return path, store
+
+    def _assert_untouched(self, config_home, path, before):
+        assert path.read_bytes() == before
+        assert not (config_home / "prekeys.db").exists()
+        assert not (config_home / "intros.db").exists()
+
+    @pytest.mark.parametrize(
+        "argv",
+        [["identity", "show"], ["identity", "rotate", "--experimental", "--yes"]],
+        ids=["show", "rotate"],
+    )
+    def test_a_full_rust_config_is_refused_and_left_alone(
+        self, config_home, tmp_path, argv, monkeypatch, capsys
+    ):
+        path, store = self._rust_home(config_home, tmp_path, dict(self.RUST_KEYS))
+        before = path.read_text()
+        # An endpoint, so rotate gets past "no endpoint configured" on its own
+        # and the refusal is the only thing that can stop it. Port 9 refuses.
+        path.write_text(
+            yaml.safe_dump(
+                yaml.safe_load(before)
+                | {"db_path": str(store), "endpoint": "http://127.0.0.1:9"}
+            )
+        )
+        before = path.read_bytes()
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+        monkeypatch.setenv("DMP_NEW_PASSPHRASE", "y")
+
+        rc = _run(argv)
+        out = capsys.readouterr()
+
+        assert rc != 0
+        assert str(store) in out.err
+        self._assert_untouched(config_home, path, before)
+        assert "user_id" not in out.out
+
+    @pytest.mark.parametrize("key", sorted(RUST_KEYS) + ["db_path"])
+    def test_any_one_rust_only_key_is_enough(
+        self, config_home, tmp_path, key, monkeypatch, capsys
+    ):
+        value = self.RUST_KEYS.get(key, "relative/dmp-rs.sqlite")
+        path, _ = self._rust_home(config_home, tmp_path, {key: value})
+        before = path.read_bytes()
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+
+        rc = _run(["identity", "show"])
+
+        assert rc != 0
+        assert key in capsys.readouterr().err
+        self._assert_untouched(config_home, path, before)
+
+
+class TestAMalformedConfigIsAMessageNotATraceback:
+    def _make(self, config_home, tmp_path, kind):
+        config_home.mkdir(parents=True, exist_ok=True)
+        path = config_home / "config.yaml"
+        if kind == "directory":
+            path.mkdir()
+        elif kind == "non-utf8":
+            path.write_bytes(b"username: \xff\xfe\x00\n")
+        elif kind == "dangling-symlink":
+            path.symlink_to(tmp_path / "gone" / "config.yaml")
+        elif kind == "bad-yaml":
+            path.write_text("username: [unclosed\n")
+        elif kind == "not-a-mapping":
+            path.write_text("- just\n- a list\n")
+        return path
+
+    @pytest.mark.parametrize(
+        "kind",
+        ["directory", "non-utf8", "dangling-symlink", "bad-yaml", "not-a-mapping"],
+    )
+    @pytest.mark.parametrize(
+        "argv",
+        [
+            ["identity", "show"],
+            ["resolvers", "list"],
+            ["init", "--no-default-resolvers", "x", "--force"],
+        ],
+        ids=["identity show", "resolvers list", "init --force"],
+    )
+    def test_it_exits_non_zero_and_names_the_file(
+        self, config_home, tmp_path, kind, argv, monkeypatch, capsys
+    ):
+        path = self._make(config_home, tmp_path, kind)
+        monkeypatch.setenv("DMP_PASSPHRASE", "x")
+
+        rc = _run(argv)
+
+        assert rc not in (0, None)
+        assert str(path) in capsys.readouterr().err
+        # Nothing written through the link either.
+        assert not (tmp_path / "gone").exists()
