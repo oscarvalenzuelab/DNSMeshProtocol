@@ -331,9 +331,9 @@ runs:
             "either: it is how this issue is found, so without it the next green run" \
             "cannot close this and the next red one opens a second." \
             "" \
-            "**Who is affected and why now:** reason 3. A weekly job's failure is" \
-            "invisible for a week at a time; the failure that produced this mechanism" \
-            "went six runs and four weeks before a manual sweep found it, and by then it" \
+            "**Who is affected and why now:** reason 3. This job runs unattended," \
+            "so its failure is invisible until somebody happens to look; the failure" \
+            "that produced this mechanism went six runs and four weeks before a manual sweep found it, and by then it" \
             "had taken the dependency audit down with it." \
             "" \
             "<sub>Filed by \`.github/actions/report-ci-failure\` for \`${wf_file}\`.</sub>")
