@@ -1369,10 +1369,13 @@ class TestSendRecv:
 
 
 class TestLoadWithoutConfig:
-    def test_identity_show_without_config_errors(self, config_home):
-        # Don't init; config doesn't exist.
-        with pytest.raises(FileNotFoundError):
+    def test_identity_show_without_config_errors(self, config_home, capsys):
+        # Don't init; config doesn't exist. A clean exit 1 with the init hint,
+        # not a FileNotFoundError traceback.
+        with pytest.raises(SystemExit) as exc:
             cli.main(["identity", "show"])
+        assert exc.value.code == 1
+        assert "dnsmesh init" in capsys.readouterr().err
 
     def test_resolvers_list_without_config_exits_cleanly(self, config_home, capsys):
         """`dmp resolvers list` on a fresh install (no config.yaml) must

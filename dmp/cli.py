@@ -410,12 +410,16 @@ class ForeignConfigError(RuntimeError):
 
 
 def _read_config_mapping(path: Path) -> Optional[dict]:
-    """The parsed config if it is a mapping, else None (absent or unparseable)."""
-    if not path.exists():
+    """The parsed config if it is a mapping, else None (absent or unreadable).
+
+    Unreadable includes a directory and non-UTF-8 bytes: the ownership checks
+    must answer before `_config_file_problem` reports those, not crash first.
+    """
+    if not path.is_file():
         return None
     try:
-        data = yaml.safe_load(path.read_text())
-    except yaml.YAMLError:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
         return None
     return data if isinstance(data, dict) else None
 
@@ -476,14 +480,13 @@ def _rust_db_path(data: dict, config_home: Path) -> Optional[Path]:
 def _other_client_store_reason(path: Path) -> Optional[str]:
     """Say why another client's identity sits behind `path`, or None.
 
-    Unlike `_foreign_config_reason`, this ignores
-    `username`. That check asks "can this CLI read this config", and the Rust
-    CLI shares `username`, `domain` and `kdf_salt` with us by design. This asks
-    "may this CLI mint a new identity here", and the answer is no wherever the
-    config is the Rust CLI's. Measured 2026-12-18: `init --force` on a Rust-CLI
-    home replaced `kdf_salt` with fresh random bytes and reset `domain`, leaving
-    every unmodelled key in place, so the file looked untouched while the
-    passphrase derived a different identity.
+    Unlike `_foreign_config_reason`, this ignores `username`: the Rust CLI
+    writes `username`, `domain` and `kdf_salt` in our spellings, so a username
+    proves nothing about whose directory this is. Every command applies it, not
+    only `init`. Measured 2026-12-18: `init --force` on a Rust-CLI home replaced
+    `kdf_salt` and reset `domain` while every unmodelled key survived, and
+    `identity show` on the same home exited 0, wrote `verify_pubkey` into the
+    Rust config and created prekeys.db and intros.db beside it.
 
     The Rust CLI keeps its store wherever `db_path` points, not necessarily
     beside the config, so a sibling-file check alone misses it. Any key only
@@ -497,29 +500,88 @@ def _other_client_store_reason(path: Path) -> Optional[str]:
     if db is not None and db.exists():
         return (
             f"{path} has db_path pointing at {db}, an existing Rust CLI store "
-            "keyed to this identity, and this command would mint a new one "
-            "over it"
+            "keyed to this identity, so this config is the Rust CLI's"
         )
     found = [key for key in _RUST_ONLY_CONFIG_KEYS if key in data]
     if found:
         return (
             f"{path} carries {', '.join(found)}, which only the Rust CLI or the "
-            "dnsmesh-app desktop client writes, and this command would mint a "
-            "new identity over theirs"
+            "dnsmesh-app desktop client writes, so this config is theirs"
         )
     return None
 
 
+def _ownership_refusal(path: Path) -> Optional[str]:
+    """The refusal to print if `path` is another client's, else None."""
+    reason = _foreign_config_reason(path) or _other_client_store_reason(path)
+    if not reason:
+        return None
+    return (
+        f"refusing to touch {path.parent}: {reason}. "
+        "Use --config-home (or DMP_CONFIG_HOME) to point this CLI at a "
+        "directory of its own."
+    )
+
+
 def _refuse_foreign_config(path: Path) -> None:
     """Exit rather than read or overwrite another implementation's config."""
-    reason = _foreign_config_reason(path) or _other_client_store_reason(path)
-    if reason:
-        _die(
-            1,
-            f"refusing to touch {path.parent}: {reason}. "
-            "Use --config-home (or DMP_CONFIG_HOME) to point this CLI at a "
-            "directory of its own.",
-        )
+    if refusal := _ownership_refusal(path):
+        _die(1, refusal)
+
+
+def _config_file_problem(path: Path) -> Optional[str]:
+    """Say why `path` cannot be read as a config at all, or None.
+
+    None also when it is simply absent; the caller decides what absent means.
+    """
+    if path.is_symlink() and not path.exists():
+        return f"{path} is a symlink to {os.readlink(path)}, which does not exist"
+    if not path.exists():
+        return None
+    if path.is_dir():
+        return f"{path} is a directory, not a config file"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        return f"{path} is not UTF-8 text"
+    except OSError as exc:
+        return f"{path} cannot be read: {exc.strerror or exc}"
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError as exc:
+        return f"{path} is not valid YAML ({str(exc).splitlines()[0]})"
+    if data is not None and not isinstance(data, dict):
+        return f"{path} holds a YAML {type(data).__name__}, not a mapping"
+    return None
+
+
+def _refuse_unreadable_config(path: Path) -> None:
+    if problem := _config_file_problem(path):
+        _die(1, f"{problem}. Fix or move it aside; nothing was written.")
+
+
+def _load_config(
+    path: Optional[Path] = None, *, missing_ok: bool = False
+) -> Optional[CLIConfig]:
+    """The one way a command loads its config.
+
+    The ownership question comes first, before "no config": the desktop app's
+    layout has no config.yaml at all, so a command that tested `path.exists()`
+    on its own told its user to run `dnsmesh init` inside the other client's
+    directory. It is also the full rule `init` uses, not only the narrower one
+    in `CLIConfig.load`, because a Rust CLI config carries a `username`.
+
+    With `missing_ok`, an absent config returns None instead of exiting.
+    """
+    path = path or _config_path()
+    if refusal := _ownership_refusal(path):
+        raise ForeignConfigError(refusal)
+    _refuse_unreadable_config(path)
+    if not path.exists():
+        if missing_ok:
+            return None
+        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
+    return CLIConfig.load(path)
 
 
 def _config_path() -> Path:
@@ -1849,6 +1911,9 @@ def cmd_init(args: argparse.Namespace) -> int:
     # against a desktop-app layout rewrote config.yaml 385 -> 822 bytes and
     # left dmp-rs.sqlite orphaned, which loses the identity for good.
     _refuse_foreign_config(path)
+    # Also before --force: an unreadable file is not provably ours to replace,
+    # and writing through a dangling symlink would create its target.
+    _refuse_unreadable_config(path)
     if path.exists() and not args.force:
         _die(1, f"config already exists at {path} (use --force to overwrite)")
 
@@ -2062,7 +2127,7 @@ def cmd_identity_show(args: argparse.Namespace) -> int:
     # the passphrase; it never touches DNS. Skip the cluster manifest
     # fetch so this command works offline (captive wi-fi, flight, DNS
     # outage) even when cluster mode is pinned in config.
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase, requires_network=False)
     try:
@@ -2092,7 +2157,7 @@ def cmd_identity_publish(args: argparse.Namespace) -> int:
         zone_anchored_identity_name,
     )
 
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase)
     try:
@@ -2140,7 +2205,7 @@ def cmd_identity_refresh_prekeys(args: argparse.Namespace) -> int:
     """
     from dmp.core.prekeys import prekey_rrset_name
 
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase)
     try:
@@ -2233,7 +2298,7 @@ def cmd_identity_rotate(args: argparse.Namespace) -> int:
         rotation_rrset_name_zone_anchored,
     )
 
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
 
     # Load the CURRENT identity via the usual passphrase path.
     old_passphrase = _load_passphrase(cfg)
@@ -2563,7 +2628,7 @@ def cmd_identity_fetch(args: argparse.Namespace) -> int:
         zone_anchored_identity_name,
     )
 
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     # Fetch is read-only — no passphrase needed. Build a minimal reader
     # path without going through _make_client (which loads the identity
     # key). In cluster mode the identity record lives inside the
@@ -3050,7 +3115,7 @@ def cmd_identity_fetch(args: argparse.Namespace) -> int:
 
 
 def cmd_contacts_add(args: argparse.Namespace) -> int:
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     try:
         if len(bytes.fromhex(args.pubkey)) != 32:
             raise ValueError
@@ -3095,7 +3160,7 @@ def cmd_contacts_add(args: argparse.Namespace) -> int:
 
 
 def cmd_contacts_list(args: argparse.Namespace) -> int:
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     if not cfg.contacts:
         print(
             "(no contacts yet — `dnsmesh contacts add <name> <pubkey_hex>` or `dnsmesh identity fetch <user> --add`)"
@@ -3109,7 +3174,7 @@ def cmd_contacts_list(args: argparse.Namespace) -> int:
 
 
 def cmd_send(args: argparse.Namespace) -> int:
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     # Codex round-23 fix: contacts can be keyed by full `user@host`
     # (post-M9, the default for `dnsmesh identity fetch user@host --add`)
     # OR by bare username (pre-M9 / shared-mesh / `dnsmesh contacts add`).
@@ -3182,7 +3247,7 @@ def cmd_intro_list(args: argparse.Namespace) -> int:
     ``requires_network=False`` so a user without network can still
     review their queue.
     """
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase, requires_network=False)
     try:
@@ -3218,7 +3283,7 @@ def cmd_intro_accept(args: argparse.Namespace) -> int:
 
     Local-only — no network needed (codex P2 round 6).
     """
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase, requires_network=False)
     try:
@@ -3244,7 +3309,7 @@ def cmd_intro_trust(args: argparse.Namespace) -> int:
 
     Local-only — no network needed (codex P2 round 6).
     """
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase, requires_network=False)
     try:
@@ -3351,7 +3416,7 @@ def cmd_intro_block(args: argparse.Namespace) -> int:
 
     Local-only — no network needed (codex P2 round 6).
     """
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase, requires_network=False)
     try:
@@ -3370,7 +3435,7 @@ def cmd_intro_block(args: argparse.Namespace) -> int:
 
 
 def cmd_recv(args: argparse.Namespace) -> int:
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     passphrase = _load_passphrase(cfg)
     client = _make_client(cfg, passphrase)
     try:
@@ -3504,7 +3569,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     which rebuilds CLIConfig from scratch and would clobber the
     operator's identity.
     """
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
 
     if getattr(args, "repair", False):
         if not cfg.endpoint:
@@ -3724,7 +3789,7 @@ def cmd_register(args: argparse.Namespace) -> int:
 
     from dmp.client.node_tokens import save_token
 
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     if not cfg.username:
         _die(
             1,
@@ -3874,7 +3939,7 @@ def cmd_tsig_register(args: argparse.Namespace) -> int:
     """
     import requests
 
-    cfg = CLIConfig.load(_config_path())
+    cfg = _load_config()
     if not cfg.username:
         _die(
             1,
@@ -4129,18 +4194,8 @@ def cmd_resolvers_discover(args: argparse.Namespace) -> int:
         print(f"  {host}")
 
     if args.save:
-        # `dnsmesh init` may not have run yet on a fresh machine; in that
-        # case there's no config to update and the user should init
-        # first. If the config does exist, we just set the new field
-        # (creating it if absent) and persist.
         path = _config_path()
-        if not path.exists():
-            _die(
-                1,
-                f"no config at {path} — run `dnsmesh init <username>` before "
-                f"`dnsmesh resolvers discover --save`",
-            )
-        cfg = CLIConfig.load(path)
+        cfg = _load_config(path)
         cfg.dns_resolvers = working
         cfg.save(path)
         print(f"saved {len(working)} resolvers to {path}")
@@ -4150,16 +4205,11 @@ def cmd_resolvers_discover(args: argparse.Namespace) -> int:
 def cmd_resolvers_list(args: argparse.Namespace) -> int:
     """Print the currently configured `dns_resolvers` list.
 
-    On a fresh install with no `config.yaml`, this used to raise
-    `FileNotFoundError` from `CLIConfig.load` and dump a traceback —
-    unfriendly for `dnsmesh resolvers list` as a diagnostic command.
-    Check for the config up front and surface a clean exit-1 with the
-    same "run `dnsmesh init` first" hint other commands use via `_die`.
+    A missing, unreadable or other-client config exits 1 with a message
+    via `_load_config`, like every other command.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     if not cfg.dns_resolvers:
         print(
             "(no dns_resolvers configured — run `dnsmesh resolvers discover "
@@ -4187,9 +4237,7 @@ def cmd_cluster_pin(args: argparse.Namespace) -> int:
     legacy endpoint without clearing the pinned anchors.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     try:
         raw = bytes.fromhex(args.operator_spk)
     except ValueError:
@@ -4236,9 +4284,7 @@ def cmd_cluster_enable(args: argparse.Namespace) -> int:
     a post-rollover health check.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     if not _cluster_anchors_pinned(cfg):
         _die(
             1,
@@ -4295,9 +4341,7 @@ def cmd_cluster_disable(args: argparse.Namespace) -> int:
     reports the current state and returns 0.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     was_enabled = cfg.cluster_enabled
     cfg.cluster_enabled = False
     cfg.save(path)
@@ -4322,9 +4366,7 @@ def cmd_cluster_fetch(args: argparse.Namespace) -> int:
     startup when DNS is unavailable.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     if not _cluster_anchors_pinned(cfg):
         _die(
             1,
@@ -4401,9 +4443,7 @@ def cmd_cluster_status(args: argparse.Namespace) -> int:
     is left running.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     if not _cluster_anchors_pinned(cfg):
         _die(
             1,
@@ -4490,9 +4530,7 @@ def cmd_bootstrap_pin(args: argparse.Namespace) -> int:
     - `signer_spk_hex` must be 64 hex chars decoding to 32 bytes.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     # Validate the user domain the same way bootstrap_rrset_name will
     # — reject malformed names here so the error surfaces at pin time,
     # not deep inside a later fetch.
@@ -4650,9 +4688,7 @@ def cmd_bootstrap_fetch(args: argparse.Namespace) -> int:
       `bootstrap_signer_spk` in config.
     """
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
     user_domain, signer_spk = _resolve_bootstrap_anchors(
         cfg,
         cli_user_domain=args.user_domain,
@@ -4704,9 +4740,7 @@ def cmd_bootstrap_discover(args: argparse.Namespace) -> int:
     from dmp.core.identity import parse_address
 
     path = _config_path()
-    if not path.exists():
-        _die(1, f"no config at {path} — run `dnsmesh init <username>` first")
-    cfg = CLIConfig.load(path)
+    cfg = _load_config(path)
 
     parsed = parse_address(args.address)
     if parsed is None:
@@ -4917,11 +4951,8 @@ def cmd_peers(args: argparse.Namespace) -> int:
 
     # Build a reader. If a config exists we honor the user's resolver
     # pool; otherwise fall back to a default `_DnsReader` (system DNS).
-    try:
-        cfg = CLIConfig.load(_config_path())
-        reader = _make_reader(cfg)
-    except FileNotFoundError:
-        reader = _DnsReader(host=None, port=53)
+    cfg = _load_config(missing_ok=True)
+    reader = _make_reader(cfg) if cfg is not None else _DnsReader(host=None, port=53)
 
     own_wire: Optional[str] = None
     self_record: Optional[HeartbeatRecord] = None
