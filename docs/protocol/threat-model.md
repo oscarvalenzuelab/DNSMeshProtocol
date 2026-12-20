@@ -290,12 +290,13 @@ What this does not give you:
 - **A node operator can hide a post but cannot delete it elsewhere.**
   Block lists are per node. A blocked post stays on every other node
   that holds it.
-- **An origin's hide spreads to peers, and so does an author's delete.**
-  Peers drop a post that its origin stops serving, as long as the origin
-  still serves other posts. An empty or unreadable index applies no such
-  rule, so the last remaining post on a peer stays until it ages out.
-  An origin operator who hides a post therefore removes it from peers
-  that follow the origin, and a failed read never removes anything.
+- **An origin's hide or an author's delete reaches peers only in part.**
+  A peer drops a post the origin stops serving only if the origin still
+  serves other posts and the post is dated at or after the oldest one
+  the origin still serves. Older posts, and posts that roll off the
+  origin's index, stay on peers until they age out. An empty or
+  unreadable index applies no such rule, so the last remaining post on a
+  peer stays too. A failed read never removes anything.
 - **A signature proves the author's key, not the person.** A stolen
   identity key can post as that author.
 - **Spam is limited, not prevented.** Each node sets a daily limit per

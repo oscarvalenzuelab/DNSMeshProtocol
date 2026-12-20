@@ -188,7 +188,7 @@ def test_policy_refuses_everyone_without_a_zone(tmp_path):
         wall.close()
 
 
-def test_wall_routes_return_500_when_the_store_fails(wall_api, monkeypatch):
+def test_wall_routes_return_500_when_the_store_fails(wall_api, monkeypatch, caplog):
     api, wall = wall_api
 
     def boom(*a, **k):
@@ -201,9 +201,18 @@ def test_wall_routes_return_500_when_the_store_fails(wall_api, monkeypatch):
         assert r.status_code == 500, p
         assert r.json() == {"error": "internal error"}
         assert "disk gone" not in r.text
+    logged = [
+        rec
+        for rec in caplog.records
+        if rec.name == "dmp.server.http_api"
+        and rec.exc_info
+        and "wall 500" in rec.getMessage()
+    ]
+    assert len(logged) == 3
+    assert all("disk gone" in str(rec.exc_info[1]) for rec in logged)
 
 
-def test_wall_page_and_feed_escape_every_field(tmp_path):
+def test_wall_page_renderer_escapes_every_field():
     from dmp.server.wall_html import render_wall_page
     from dmp.server.wall_store import WallRow
 
