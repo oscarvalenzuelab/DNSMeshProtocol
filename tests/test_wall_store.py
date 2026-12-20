@@ -139,3 +139,66 @@ def test_absence_rule_removes_deleted_keeps_older(make):
     assert ids == {a.post_id_hex, c.post_id_hex}
     s.ingest_remote("peer.test", [], NOW)
     assert len(s.list_feed(NOW)) == 2
+
+
+def test_bad_blocklist_bytes_do_not_raise(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    p, w = _mk(1, NOW - 5)
+    bl.write_text(p.post_id_hex + "\n")
+    s = make(blocklist_path=str(bl))
+    s.add_local(p, w, NOW)
+    assert s.list_feed(NOW) == []
+    bl.write_bytes(b"\xff\xfe\x00bad\n")
+    s.sweep(NOW)
+    assert s.list_feed(NOW) == []  # previous entries kept
+    bad = tmp_path / "bad2.txt"
+    bad.write_bytes(b"\xff\xfe\n")
+    make(blocklist_path=str(bad))  # constructor does not raise
+
+
+def test_blocklist_path_is_directory_does_not_raise(make, tmp_path):
+    d = tmp_path / "adir"
+    d.mkdir()
+    s = make(blocklist_path=str(d))
+    p, w = _mk(1, NOW - 5)
+    s.add_local(p, w, NOW)
+    s.sweep(NOW)
+    assert len(s.list_feed(NOW)) == 1
+
+
+def test_missing_blocklist_is_empty(make, tmp_path):
+    s = make(blocklist_path=str(tmp_path / "nope.txt"))
+    p, w = _mk(1, NOW - 5)
+    s.add_local(p, w, NOW)
+    s.sweep(NOW)
+    assert len(s.list_feed(NOW)) == 1
+
+
+def test_same_post_id_from_two_authors_both_kept(make):
+    s = make()
+    a, wa = _mk(7, NOW - 30, username="alice", zone="a.test")
+    m, wm = _mk(7, NOW - 40, username="mallory", zone="b.test")
+    assert a.post_id == m.post_id
+    s.ingest_remote("a.test", [(a, wa)], NOW)
+    s.ingest_remote("b.test", [(m, wm)], NOW)
+    assert {r.author for r in s.list_feed(NOW)} == {"alice@a.test", "mallory@b.test"}
+    s.ingest_remote("b.test", [(m, wm)], NOW)
+    assert len(s.list_feed(NOW)) == 2
+    # b.test now serves only an older post: absence rule drops m, not alice.
+    other, wo = _mk(8, NOW - 45, username="mallory", zone="b.test")
+    s.ingest_remote("b.test", [(other, wo)], NOW)
+    rows = s.list_feed(NOW)
+    assert {(r.author, r.post_id) for r in rows} == {
+        ("alice@a.test", a.post_id_hex),
+        ("mallory@b.test", other.post_id_hex),
+    }
+
+
+def test_daily_count_survives_pruning(make):
+    s = make(feed_size=2)
+    for i in range(1, 4):
+        p, w = _mk(i, NOW - 10 + i)
+        s.add_local(p, w, NOW)
+    s.sweep(NOW)
+    assert len(s.list_feed(NOW)) == 2
+    assert s.count_local_since("alice", NOW - 86400) == 3

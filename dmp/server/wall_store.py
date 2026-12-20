@@ -7,6 +7,7 @@ absence rule for remote deletions.
 
 from __future__ import annotations
 
+import logging
 import os
 import sqlite3
 import threading
@@ -15,11 +16,14 @@ from typing import List, Optional, Set, Tuple
 
 from dmp.core.wall import WallPost
 
-_SCHEMA_VERSION = 1
+logger = logging.getLogger(__name__)
 
-_SCHEMA_V1 = """
+_SCHEMA_VERSION = 2
+_LOG_WINDOW_SECONDS = 86400
+
+_SCHEMA_V2 = """
 CREATE TABLE IF NOT EXISTS posts (
-    post_id TEXT PRIMARY KEY,
+    post_id TEXT NOT NULL,
     username TEXT NOT NULL,
     zone TEXT NOT NULL,
     origin TEXT NOT NULL,
@@ -27,10 +31,16 @@ CREATE TABLE IF NOT EXISTS posts (
     text TEXT NOT NULL,
     wire TEXT NOT NULL,
     received_at INTEGER NOT NULL,
-    local INTEGER NOT NULL
+    local INTEGER NOT NULL,
+    PRIMARY KEY (username, zone, post_id)
 );
 CREATE INDEX IF NOT EXISTS posts_ts ON posts(ts);
 CREATE INDEX IF NOT EXISTS posts_origin ON posts(origin, ts);
+CREATE TABLE IF NOT EXISTS post_log (
+    username TEXT NOT NULL,
+    ts INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS post_log_user ON post_log(username, ts);
 """
 
 
@@ -76,9 +86,12 @@ class WallStore:
                 f"{cur_version}, but this binary only understands up to "
                 f"{_SCHEMA_VERSION}."
             )
-        if cur_version < 1:
-            self._conn.executescript(_SCHEMA_V1)
-            self._conn.execute("PRAGMA user_version = 1")
+        if cur_version < 2:
+            # v1 keyed posts on post_id alone (squattable); nothing shipped,
+            # so rebuild rather than carry rows across.
+            self._conn.execute("DROP TABLE IF EXISTS posts")
+            self._conn.executescript(_SCHEMA_V2)
+            self._conn.execute("PRAGMA user_version = 2")
 
     # ------------------------------------------------------------------
     # block list
@@ -89,15 +102,24 @@ class WallStore:
         authors: Set[str] = set()
         path = self._blocklist_path
         if path and os.path.exists(path):
-            with open(path, "r", encoding="utf-8") as fh:
-                for line in fh:
-                    entry = line.split("#", 1)[0].strip()
-                    if not entry:
-                        continue
-                    if entry.startswith("author:"):
-                        authors.add(entry[len("author:") :].strip().lower())
-                    else:
-                        ids.add(entry.lower())
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    lines = fh.read().splitlines()
+            except (OSError, UnicodeDecodeError) as exc:
+                logger.warning(
+                    "wall block list %r unreadable (%s); keeping previous list",
+                    path,
+                    exc,
+                )
+                return
+            for line in lines:
+                entry = line.split("#", 1)[0].strip()
+                if not entry:
+                    continue
+                if entry.startswith("author:"):
+                    authors.add(entry[len("author:") :].strip().lower())
+                else:
+                    ids.add(entry.lower())
         self._blocked_ids = ids
         self._blocked_authors = authors
 
@@ -113,7 +135,7 @@ class WallStore:
 
     def add_local(self, post: WallPost, wire: str, now: int) -> None:
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 """INSERT OR IGNORE INTO posts
                    (post_id, username, zone, origin, ts, text, wire,
                     received_at, local)
@@ -129,6 +151,11 @@ class WallStore:
                     int(now),
                 ),
             )
+            if cur.rowcount > 0:
+                self._conn.execute(
+                    "INSERT INTO post_log (username, ts) VALUES (?, ?)",
+                    (post.username, int(post.ts)),
+                )
             self._conn.commit()
 
     def delete_local(self, author_username: str, wire: str) -> bool:
@@ -164,16 +191,15 @@ class WallStore:
                 )
                 added += cur.rowcount
             if posts:
-                ids = [p.post_id_hex for p, _ in posts]
+                keep = {(p.username, p.zone, p.post_id_hex) for p, _ in posts}
                 oldest = min(int(p.ts) for p, _ in posts)
                 rows = self._conn.execute(
-                    "SELECT post_id FROM posts "
+                    "SELECT rowid, username, zone, post_id FROM posts "
                     "WHERE local = 0 AND origin = ? AND ts >= ?",
                     (origin_zone, oldest),
                 ).fetchall()
-                keep = set(ids)
-                gone = [(r[0],) for r in rows if r[0] not in keep]
-                self._conn.executemany("DELETE FROM posts WHERE post_id = ?", gone)
+                gone = [(r[0],) for r in rows if (r[1], r[2], r[3]) not in keep]
+                self._conn.executemany("DELETE FROM posts WHERE rowid = ?", gone)
             self._conn.commit()
         return added
 
@@ -185,12 +211,16 @@ class WallStore:
             )
             removed = cur.rowcount
             cur = self._conn.execute(
-                """DELETE FROM posts WHERE post_id NOT IN (
-                       SELECT post_id FROM posts
+                """DELETE FROM posts WHERE rowid NOT IN (
+                       SELECT rowid FROM posts
                        ORDER BY ts DESC, post_id DESC LIMIT ?)""",
                 (self._feed_size,),
             )
             removed += cur.rowcount
+            self._conn.execute(
+                "DELETE FROM post_log WHERE ts < ?",
+                (int(now) - _LOG_WINDOW_SECONDS,),
+            )
             self._conn.commit()
             return removed
 
@@ -201,8 +231,7 @@ class WallStore:
     def count_local_since(self, username: str, since: int) -> int:
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) FROM posts "
-                "WHERE local = 1 AND username = ? AND ts >= ?",
+                "SELECT COUNT(*) FROM post_log WHERE username = ? AND ts >= ?",
                 (username, int(since)),
             ).fetchone()
         return int(row[0])
