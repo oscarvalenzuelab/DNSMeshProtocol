@@ -16,6 +16,15 @@ on:
   # waiting until Monday to find out — and so the failure reporter below has a
   # path that can actually be exercised.
   workflow_dispatch:
+    inputs:
+      gate:
+        # Set by the lockfile refresh, which dispatches this on its own branch
+        # because the pull_request run of a github-actions pull request is held
+        # for approval (#207). That pull request shows the result, so the run
+        # files no issue.
+        description: "This run gates a pull request; do not file an issue"
+        type: boolean
+        default: false
 
 # Minimum GITHUB_TOKEN perms. CodeQL flagged the absence as
 # `actions/missing-workflow-permissions`; every job in this workflow
@@ -170,7 +179,8 @@ jobs:
     # only the unattended runs need somewhere to be seen.
     if: >-
       always() &&
-      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
+      !inputs.gate
     runs-on: ubuntu-latest
     # Deliberately NOT serialised with `concurrency:`. An earlier version was,
     # to stop two overlapping runs both finding no issue and both creating one.

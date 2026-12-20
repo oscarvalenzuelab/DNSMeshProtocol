@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  # The weekly lockfile refresh dispatches this on its own branch. Its pull
+  # request is authored by github-actions, so the pull_request run is held for
+  # approval and never executes (#207).
+  workflow_dispatch:
 
 # Minimum GITHUB_TOKEN perms. CodeQL flagged the absence as
 # `actions/missing-workflow-permissions`; every job in this workflow

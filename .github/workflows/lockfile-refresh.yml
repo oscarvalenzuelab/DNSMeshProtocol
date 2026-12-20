@@ -29,8 +29,19 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # Nothing else. This job resolves against live PyPI, where an sdist's
+      # build code runs, so dispatching the checks and posting statuses is
+      # done by the `dispatch` and `gate` jobs below, which install nothing.
+    outputs:
+      operation: ${{ steps.cpr.outputs.pull-request-operation }}
+      head-sha: ${{ steps.cpr.outputs.pull-request-head-sha }}
+      branch: ${{ steps.cpr.outputs.pull-request-branch }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # create-pull-request authenticates its own push from its token
+          # input, so no token needs to sit in .git/config while pip runs.
+          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -63,6 +74,7 @@ jobs:
             --generate-hashes requirements.txt -o requirements-node.lock
 
       - name: Open a pull request if anything moved
+        id: cpr
         uses: peter-evans/create-pull-request@v8
         with:
           branch: deps/lockfile-refresh
@@ -83,9 +95,134 @@ jobs:
             workflow fails when a pin falls below a declared floor, which is
             the drift this refresh exists to clear.
 
+            `CI` and `security` are dispatched on this branch by the refresh,
+            so their results are the `workflow_dispatch` runs. The
+            `pull_request` runs of a pull request authored by github-actions
+            are held for approval and never execute.
+
+  dispatch:
+    name: start the refresh pull request's checks
+    needs: [refresh]
+    # The pull_request runs of the refresh pull request are held for approval,
+    # because github-actions authored it, so they never execute and the
+    # refresh cannot be gated (#207; #204 sat five weeks that way with the fix
+    # #206 was red for). A workflow_dispatch run started with GITHUB_TOKEN does
+    # execute, on the branch head, but the pull request's status rollup leaves
+    # it out, so the `gate` job carries each verdict onto the pull request as a
+    # commit status. tests/test_lockfile_refresh_gate.py keeps the list of
+    # workflows here equal to the workflows with a pull_request trigger.
+    if: >-
+      needs.refresh.outputs.operation == 'created' ||
+      needs.refresh.outputs.operation == 'updated'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SHA: ${{ needs.refresh.outputs.head-sha }}
+    steps:
+      - name: Mark each check pending on the pull request
+        # Pending first, so a gate that never reports leaves the pull request
+        # unfinished rather than green.
+        id: pending
+        run: |
+          set -euo pipefail
+          for wf in ci.yml security.yml; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state=pending -f context="refresh gate / $wf" \
+              -f description="dispatched; waiting for the run" >/dev/null
+          done
+
+      - name: Dispatch the checks on the refresh branch
+        env:
+          BRANCH: ${{ needs.refresh.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          gh workflow run security.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f gate=true
+
+      - name: Replace the pending statuses when the dispatch failed
+        # `gate` is skipped when this job fails, so nothing else would ever
+        # replace a pending status. Only when the pending step actually ran:
+        # if it failed before posting, there is nothing to replace. Every
+        # check is marked, including one whose dispatch may have gone through,
+        # because no verdict for it will be posted either.
+        if: failure() && steps.pending.outcome != 'skipped'
+        run: |
+          for wf in ci.yml security.yml; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state=error -f context="refresh gate / $wf" \
+              -f description="the refresh could not dispatch its checks; see the refresh run" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              >/dev/null || echo "::error::could not mark $wf as errored on $SHA"
+          done
+
+  gate:
+    name: gate the refresh pull request
+    needs: [refresh, dispatch]
+    if: needs.dispatch.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    permissions:
+      actions: read
+      statuses: write
+    steps:
+      - name: Wait for each dispatched check and post its verdict
+        # A red check is a verdict, posted as a failure status, and this job
+        # still succeeds: the pull request shows it. This job fails only when it
+        # cannot deliver a verdict at all, which the reporter then files.
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.refresh.outputs.head-sha }}
+        run: |
+          set -uo pipefail
+          post() {  # workflow, state, description, [run url]
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state="$2" -f context="refresh gate / $1" -f description="$3" \
+              ${4:+-f target_url="$4"} >/dev/null
+          }
+          rc=0
+          for wf in ci.yml security.yml; do
+            # A dispatch is recorded asynchronously. Up to ten minutes to appear.
+            id=""
+            for _ in $(seq 1 20); do
+              if out=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "$wf" \
+                         --commit "$SHA" --event workflow_dispatch \
+                         --json databaseId --jq '.[0].databaseId // empty'); then
+                if [ -n "$out" ]; then id=$out; break; fi
+              fi
+              sleep 30
+            done
+            if [ -z "$id" ]; then
+              echo "::error::no workflow_dispatch run of $wf was found on $SHA"
+              post "$wf" error "no dispatched run was found for this commit" || true
+              rc=1; continue
+            fi
+            url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id"
+            # Waiting only; the verdict is read from the run afterwards.
+            gh run watch "$id" --repo "$GITHUB_REPOSITORY" --interval 30 >/dev/null 2>&1
+            if ! conclusion=$(gh run view "$id" --repo "$GITHUB_REPOSITORY" \
+                                --json status,conclusion \
+                                --jq 'if .status == "completed" then .conclusion else "" end'); then
+              conclusion=""
+            fi
+            case "$conclusion" in
+              success)
+                post "$wf" success "the dispatched run passed" "$url" || rc=1 ;;
+              "")
+                echo "::error::could not read a finished result for $url"
+                post "$wf" error "could not read the dispatched run's result" "$url" || true
+                rc=1 ;;
+              *)
+                post "$wf" failure "the dispatched run ended: $conclusion" "$url" || rc=1 ;;
+            esac
+          done
+          exit "$rc"
+
   report:
     name: report an unattended failure
-    needs: [refresh]
+    needs: [refresh, dispatch, gate]
     # `always()` so this job runs whatever `refresh` did. Both outcomes have
     # work: a failure opens or updates the issue, and a success closes it, which
     # is what makes an open issue mean "currently red" rather than "was red
@@ -123,6 +260,9 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Only the local action is needed; it takes its token as an input.
+          persist-credentials: false
 
       - uses: ./.github/actions/report-ci-failure
         with:
