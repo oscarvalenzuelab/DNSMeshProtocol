@@ -16,7 +16,9 @@ Optional third-party deps (requests, boto3) are imported lazily inside the
 backends that need them so the core library stays usable without them.
 """
 
+import random
 import re
+import time
 from typing import Optional, List
 
 import dns.update
@@ -172,11 +174,51 @@ class DNSUpdatePublisher(DNSRecordWriter):
             return False
 
 
+_CF_QUOTED_RE = re.compile(r'^\s*"((?:[^"\\]|\\.)*)"(?:\s+"(?:[^"\\]|\\.)*")*\s*$')
+_CF_CHUNK_RE = re.compile(r'"((?:[^"\\]|\\.)*)"')
+
+
+def _cf_txt_matches(content: str, value: str) -> bool:
+    """Whether a Cloudflare TXT record's ``content`` holds ``value``.
+
+    We write ``content`` raw, but a record created through the dashboard
+    or a newer API client may hold the quoted form (``"a" "b"``), which
+    Cloudflare returns as written. Accept either, so republishing does
+    not add a duplicate and delete finds the record.
+    """
+    if content == value:
+        return True
+    if _CF_QUOTED_RE.match(content):
+        chunks = _CF_CHUNK_RE.findall(content)
+        joined = "".join(re.sub(r"\\(.)", r"\1", c) for c in chunks)
+        return joined == value
+    return False
+
+
+def _r53_name(name: str) -> str:
+    """Route53 returns names lower-cased with a trailing dot."""
+    return name.rstrip(".").lower()
+
+
 class CloudflarePublisher(DNSRecordWriter):
     """Publish DNS records via the Cloudflare API.
 
     Free tier supports up to 1000 DNS records per zone.
+
+    Cloudflare stores each TXT value at a name as its own record with its
+    own id, so append semantics need no merge: publish creates a record
+    for its value (or refreshes the one already holding it) and never
+    writes over a record holding anything else. Delete with a value
+    removes only the records holding that value. Other TXT values at the
+    name (site verification, SPF, other users' DMP records) and records
+    of other types are never touched. Delete without a value returns
+    False, as on Route53, rather than remove records that are not ours.
     """
+
+    # Cloudflare rejects a create that duplicates an existing record.
+    _IDENTICAL_RECORD = 81058
+    _PAGE_SIZE = 100
+    _MAX_PAGES = 50
 
     def __init__(self, zone_id: str, api_token: str):
         self.zone_id = zone_id
@@ -199,7 +241,24 @@ class CloudflarePublisher(DNSRecordWriter):
     ) -> bool:
         try:
             ttl = max(60, ttl)  # Cloudflare minimum TTL
-            existing = self._find_record(name, "TXT")
+            mine = [
+                r
+                for r in self._list_records(name, "TXT")
+                if _cf_txt_matches(r.get("content", ""), value)
+            ]
+            requests = self._requests()
+            if mine:
+                record = mine[0]
+                if record.get("ttl") == ttl:
+                    return True
+                # Refresh the TTL of the record that already holds our
+                # value. PATCH so nothing else about it changes.
+                response = requests.patch(
+                    f"{self.base_url}/{record['id']}",
+                    headers=self.headers,
+                    json={"ttl": ttl},
+                )
+                return bool(response.json().get("success", False))
             # Cloudflare's v4 API stores ``content`` as a literal string
             # and handles DNS wire-format string splitting internally,
             # up to their ~2048-character content cap. Passing a
@@ -208,49 +267,87 @@ class CloudflarePublisher(DNSRecordWriter):
             # Values that exceed Cloudflare's cap will get an API error
             # response (surfaced via `response.json().get("success", False)`)
             # rather than silent corruption.
-            content = value
             payload = {
                 "type": "TXT",
                 "name": name,
-                "content": content,
+                "content": value,
                 "ttl": ttl,
                 "proxied": proxied,
             }
-            requests = self._requests()
-            if existing:
-                url = f"{self.base_url}/{existing['id']}"
-                response = requests.put(url, headers=self.headers, json=payload)
-            else:
-                response = requests.post(
-                    self.base_url, headers=self.headers, json=payload
-                )
-            return response.json().get("success", False)
+            body = requests.post(self.base_url, headers=self.headers, json=payload)
+            body = body.json()
+            if body.get("success", False):
+                return True
+            # Another writer created the same value between our list and
+            # our create. The value is published, which is what we wanted.
+            codes = {e.get("code") for e in body.get("errors") or []}
+            return self._IDENTICAL_RECORD in codes
         except Exception as e:
             print(f"Cloudflare API error: {e}")
             return False
 
-    def _find_record(self, name: str, record_type: str):
-        try:
-            response = self._requests().get(
+    def _list_records(self, name: str, record_type: str) -> List[dict]:
+        """Every record of ``record_type`` at ``name``, across all pages.
+
+        Raises if any page fails: a failed list is "could not look", and
+        reading it as "nothing there" would lead to a blind write or a
+        delete of the wrong record.
+        """
+        requests = self._requests()
+        records: List[dict] = []
+        for page in range(1, self._MAX_PAGES + 1):
+            result = requests.get(
                 self.base_url,
                 headers=self.headers,
-                params={"name": name, "type": record_type},
-            )
-            result = response.json()
-            if result["success"] and result["result"]:
-                return result["result"][0]
-            return None
+                params={
+                    "name": name,
+                    "type": record_type,
+                    "page": page,
+                    "per_page": self._PAGE_SIZE,
+                },
+            ).json()
+            if not result.get("success"):
+                raise RuntimeError(
+                    f"listing {record_type} records at {name} failed: "
+                    f"{result.get('errors')}"
+                )
+            records.extend(result.get("result") or [])
+            info = result.get("result_info") or {}
+            if page >= int(info.get("total_pages") or 1):
+                return records
+        raise RuntimeError(
+            f"more than {self._MAX_PAGES} pages of {record_type} at {name}"
+        )
+
+    def _find_record(self, name: str, record_type: str):
+        try:
+            records = self._list_records(name, record_type)
+            return records[0] if records else None
         except Exception:
             return None
 
     def delete_txt_record(self, name: str, value: Optional[str] = None) -> bool:
         try:
-            record = self._find_record(name, "TXT")
-            if not record:
-                return True
-            url = f"{self.base_url}/{record['id']}"
-            response = self._requests().delete(url, headers=self.headers)
-            return response.json().get("success", False)
+            if value is None:
+                # A delete by name alone cannot be honoured without
+                # touching records that are not ours: the TXT set at a
+                # name can hold site verification, SPF or other users'
+                # values. Refuse, as Route53 does, so the caller (a
+                # whole-RRset delete in a dynamic update answers
+                # SERVFAIL) knows nothing was removed and can delete by
+                # value instead.
+                return False
+            records = [
+                r
+                for r in self._list_records(name, "TXT")
+                if _cf_txt_matches(r.get("content", ""), value)
+            ]
+            ok = True
+            for record in records:
+                url = f"{self.base_url}/{record['id']}"
+                response = self._requests().delete(url, headers=self.headers)
+                ok = bool(response.json().get("success", False)) and ok
+            return ok
         except Exception as e:
             print(f"Cloudflare delete error: {e}")
             return False
@@ -259,9 +356,36 @@ class CloudflarePublisher(DNSRecordWriter):
 class Route53Publisher(DNSRecordWriter):
     """Publish DNS records via AWS Route53.
 
+    Route53 holds every TXT value at a name in one RRset, and a change
+    replaces the whole set. So publish and delete read the current RRset
+    and write it back with only our value added or removed, leaving every
+    other value (site verification, SPF, other users' DMP records) as it
+    was. Records of other types are separate RRsets and are not touched.
+
+    The read and the write are made atomic with a compare-and-swap: the
+    change batch DELETEs the RRset exactly as we read it and CREATEs the
+    new one. Route53 applies a batch all-or-nothing and rejects a DELETE
+    whose TTL or values no longer match, so if another writer changed
+    the name in between, nothing is written; we read again and retry, up
+    to ``_MAX_ATTEMPTS`` times, then report failure.
+
+    The RRset has a single TTL; a publish sets it to the caller's TTL.
+
     Route53 DELETE requires the exact record value. If `value` is not provided
     to `delete_txt_record`, the caller gets False.
     """
+
+    _MAX_ATTEMPTS = 5
+    _BACKOFF_SECONDS = 0.1
+    # Route53 answers InvalidChangeBatch both for "the RRset changed
+    # since you read it" and for batches that can never succeed
+    # (duplicate value, malformed value, size limits). Only these
+    # messages mean the former and are worth a fresh read and retry.
+    _CONFLICT_MESSAGES = (
+        "do not match the current values",
+        "but it already exists",
+        "but it was not found",
+    )
 
     def __init__(self, hosted_zone_id: str, aws_access_key: str, aws_secret_key: str):
         import boto3
@@ -272,35 +396,126 @@ class Route53Publisher(DNSRecordWriter):
             aws_access_key_id=aws_access_key,
             aws_secret_access_key=aws_secret_key,
         )
+        self._sleep = time.sleep
+
+    @staticmethod
+    def _wire(value: str) -> str:
+        # Route53 represents multi-string TXT RDATA as a single
+        # ``Value`` field containing space-separated quoted chunks:
+        #     "chunk1" "chunk2" "chunk3"
+        # Each quoted chunk must be <= 255 bytes (the RFC 1035 TXT
+        # character-string cap). Values at or below the cap round-
+        # trip as a single quoted string.
+        return " ".join(f'"{c}"' for c in _split_txt_value(value))
+
+    def _read_txt(self, name: str) -> Optional[dict]:
+        """The TXT RRset at ``name`` as Route53 holds it, or None.
+
+        Route53 lists from the start name onwards, so the first set
+        returned may belong to a different name or type.
+        """
+        response = self.client.list_resource_record_sets(
+            HostedZoneId=self.hosted_zone_id,
+            StartRecordName=name,
+            StartRecordType="TXT",
+            MaxItems="1",
+        )
+        for rrset in response.get("ResourceRecordSets", []):
+            if (
+                rrset.get("Type") == "TXT"
+                and _r53_name(rrset.get("Name", "")) == _r53_name(name)
+                and "SetIdentifier" not in rrset
+            ):
+                return rrset
+        return None
+
+    def _swap(
+        self, name: str, current: Optional[dict], values: List[str], ttl: int
+    ) -> bool:
+        """Replace ``current`` with ``values`` atomically.
+
+        Returns False if Route53 rejected the batch because the RRset no
+        longer matches ``current``; raises on any other error, including
+        an InvalidChangeBatch that a retry cannot fix.
+        """
+        changes = []
+        if current is not None:
+            changes.append(
+                {
+                    "Action": "DELETE",
+                    "ResourceRecordSet": {
+                        "Name": current["Name"],
+                        "Type": "TXT",
+                        "TTL": current["TTL"],
+                        "ResourceRecords": current["ResourceRecords"],
+                    },
+                }
+            )
+        if values:
+            changes.append(
+                {
+                    "Action": "CREATE",
+                    "ResourceRecordSet": {
+                        "Name": name,
+                        "Type": "TXT",
+                        "TTL": ttl,
+                        "ResourceRecords": [{"Value": v} for v in values],
+                    },
+                }
+            )
+        if not changes:
+            return True
+        try:
+            response = self.client.change_resource_record_sets(
+                HostedZoneId=self.hosted_zone_id,
+                ChangeBatch={"Changes": changes},
+            )
+        except Exception as e:
+            error = (getattr(e, "response", None) or {}).get("Error", {})
+            message = str(error.get("Message", ""))
+            if error.get("Code") == "InvalidChangeBatch" and any(
+                m in message for m in self._CONFLICT_MESSAGES
+            ):
+                return False
+            raise
+        if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
+            raise RuntimeError(f"Route53 returned {response['ResponseMetadata']}")
+        return True
+
+    def _edit(self, name: str, edit, ttl: Optional[int]) -> bool:
+        """Read-modify-write the TXT RRset at ``name`` with retries.
+
+        ``edit`` maps the current list of values to the new list, or to
+        None when no change is needed.
+        """
+        for attempt in range(self._MAX_ATTEMPTS):
+            if attempt:
+                # Jittered backoff so two writers racing on one name
+                # do not collide again on the next round.
+                self._sleep(self._BACKOFF_SECONDS * attempt * (0.5 + random.random()))
+            current = self._read_txt(name)
+            values = [r["Value"] for r in (current or {}).get("ResourceRecords", [])]
+            new_values = edit(values)
+            if new_values is None:
+                return True
+            new_ttl = ttl if ttl is not None else (current or {}).get("TTL", 300)
+            if self._swap(name, current, new_values, new_ttl):
+                return True
+        print(f"Route53: {name} kept changing under us; gave up")
+        return False
 
     def publish_txt_record(self, name: str, value: str, ttl: int = 300) -> bool:
         try:
-            # Route53 represents multi-string TXT RDATA as a single
-            # ``Value`` field containing space-separated quoted chunks:
-            #     "chunk1" "chunk2" "chunk3"
-            # Each quoted chunk must be <= 255 bytes (the RFC 1035 TXT
-            # character-string cap). Values at or below the cap round-
-            # trip as a single quoted string, matching the prior
-            # behavior.
-            chunks = _split_txt_value(value)
-            record_value = " ".join(f'"{c}"' for c in chunks)
-            response = self.client.change_resource_record_sets(
-                HostedZoneId=self.hosted_zone_id,
-                ChangeBatch={
-                    "Changes": [
-                        {
-                            "Action": "UPSERT",
-                            "ResourceRecordSet": {
-                                "Name": name,
-                                "Type": "TXT",
-                                "TTL": ttl,
-                                "ResourceRecords": [{"Value": record_value}],
-                            },
-                        }
-                    ]
-                },
-            )
-            return response["ResponseMetadata"]["HTTPStatusCode"] == 200
+            wire = self._wire(value)
+
+            def add(values: List[str]) -> Optional[List[str]]:
+                if wire in values:
+                    return None
+                return values + [wire]
+
+            # An existing value with a different TTL is left as it is:
+            # refreshing it would rewrite the whole RRset for nothing.
+            return self._edit(name, add, ttl)
         except Exception as e:
             print(f"Route53 error: {e}")
             return False
@@ -313,25 +528,14 @@ class Route53Publisher(DNSRecordWriter):
             # Must match the exact wire form we wrote — multi-string
             # quoted chunks for long values, single quoted string for
             # short ones. See publish_txt_record.
-            chunks = _split_txt_value(value)
-            record_value = " ".join(f'"{c}"' for c in chunks)
-            response = self.client.change_resource_record_sets(
-                HostedZoneId=self.hosted_zone_id,
-                ChangeBatch={
-                    "Changes": [
-                        {
-                            "Action": "DELETE",
-                            "ResourceRecordSet": {
-                                "Name": name,
-                                "Type": "TXT",
-                                "TTL": 300,
-                                "ResourceRecords": [{"Value": record_value}],
-                            },
-                        }
-                    ]
-                },
-            )
-            return response["ResponseMetadata"]["HTTPStatusCode"] == 200
+            wire = self._wire(value)
+
+            def remove(values: List[str]) -> Optional[List[str]]:
+                if wire not in values:
+                    return None
+                return [v for v in values if v != wire]
+
+            return self._edit(name, remove, None)
         except Exception as e:
             print(f"Route53 delete error: {e}")
             return False

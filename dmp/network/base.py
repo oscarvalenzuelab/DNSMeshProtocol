@@ -29,9 +29,10 @@ class DNSRecordWriter(ABC):
     def delete_txt_record(self, name: str, value: Optional[str] = None) -> bool:
         """Delete a TXT record at fully-qualified `name`.
 
-        Some backends (Route53) require the record value to target an exact
-        RRset; others (Cloudflare, BIND UPDATE) delete by name alone. Callers
-        should pass `value` when known; backends that don't need it ignore it.
+        Some backends (Route53, Cloudflare) require the value and return
+        False without one, because the name may hold TXT records that are
+        not theirs; others (BIND UPDATE) delete by name alone. Callers
+        should pass `value` when known.
         """
 
 
