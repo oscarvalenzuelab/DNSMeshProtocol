@@ -20,8 +20,10 @@ that you would not put on a billboard.
 
 ## What a node needs
 
-Reading the wall is always on. Every node serves the feed over HTTP and
-over DNS.
+Every node serves the feed over HTTP. Over DNS, a node answers wall
+names only for the zone it serves, and only when DNS UPDATE is enabled
+or apex records are set (`DMP_DNS_APEX_A` and the other
+`DMP_DNS_APEX_*` settings).
 
 Posting needs a served zone and DNS UPDATE enabled
 (`DMP_DNS_UPDATE_ENABLED=1`). With no served zone every wall UPDATE is
@@ -30,7 +32,27 @@ reflects the zone only. It does not check whether UPDATE is enabled.
 
 A post is signed by the author's identity key. The node accepts it only
 from the author's own node zone, and only through a TSIG key whose scope
-covers the author's wall name.
+covers the author's wall name. The username must be a plain registration
+name: lowercase letters, digits, `.`, `_` and `-`. Peers apply the same
+rule to every post they copy.
+
+### Other nodes find your wall by your served zone
+
+Other nodes learn your zone from your heartbeat and read
+`_dnsmesh-wall.<zone>` under it. The heartbeat advertises the served
+zone (`DMP_SERVED_ZONE`, or the first of `DMP_CLAIM_PROVIDER_ZONE`,
+`DMP_CLUSTER_BASE_DOMAIN`, `DMP_DOMAIN` and `DMP_NODE_HOSTNAME` that is
+set), and the wall is served under that same zone, so the two always
+match. If another operator adds your node to their seeds by hand, they
+must use that zone too.
+
+### One node per zone
+
+The wall store is per node and is not copied between nodes of a
+cluster. A zone answered by several nodes is not supported for the
+wall: each node holds only the posts made to it, so peers reading the
+zone would see posts come and go depending on which node answered.
+Serve each wall zone from one node.
 
 ## The eight settings
 
@@ -43,12 +65,38 @@ Set these as environment variables and restart the node.
 | `DMP_WALL_MAX_CHARS` | `280` | Longest post text, at least 1. |
 | `DMP_WALL_DAILY_LIMIT` | `20` | Posts per user per 24 hours, counted by the time the node received them. `0` stops all new posts. |
 | `DMP_WALL_MAX_AGE_SECONDS` | `2592000` (30 days) | How long a post is kept and shown. |
-| `DMP_WALL_FEED_SIZE` | `50` | How many posts the feed keeps. |
+| `DMP_WALL_FEED_SIZE` | `50` | How many posts the feed shows, and how many posts the node keeps from each peer zone. |
 | `DMP_WALL_DB_PATH` | next to the record database, with `_wall` added to the name (`dmp.db` becomes `dmp_wall.db`) | The wall's own sqlite file. |
 | `DMP_WALL_BLOCKLIST_PATH` | unset | Path to a block list file. |
 
 A bad value stops the node at start with a message that names the
 variable.
+
+### How long posts are kept
+
+Posts made on this node are removed only when they pass
+`DMP_WALL_MAX_AGE_SECONDS`. No number of posts from peers can push them
+out. Posts copied from peers are kept up to `DMP_WALL_FEED_SIZE` per
+peer zone, and up to 25 times `DMP_WALL_FEED_SIZE` in all, newest first.
+A copied post older than the maximum age is never stored. The feed
+shows the newest `DMP_WALL_FEED_SIZE` posts of both kinds.
+
+## Upgrading
+
+After an upgrade to a version with the wall, posting is on for every
+registered user, because `DMP_WALL_POSTING` defaults to `everyone`. To
+keep the wall closed, set this before you restart:
+
+```
+DMP_WALL_POSTING=nobody
+```
+
+To let only some users post, use a list:
+
+```
+DMP_WALL_POSTING=list
+DMP_WALL_POSTERS=alice,bob
+```
 
 ## What "nobody" means
 
@@ -73,6 +121,9 @@ after `#` is a comment.
 
 # every post by one author
 author:mallory@mesh.example.com
+
+# every post from one zone, and the zone is not read at all
+zone:spam.example.net
 ```
 
 The node reads the file at start and again on each wall worker tick
@@ -81,8 +132,21 @@ minutes, with no restart. If the file exists but cannot be read, the
 node keeps the list it had. If the file is missing, the list is cleared
 and everything is unblocked at the next tick.
 
-Blocked posts are hidden from the feed, the page and the DNS answers.
-They are not deleted from anyone else's node. Block lists are per node.
+A `zone:` entry covers posts whose author is in that zone, and posts
+copied from that zone. This node stops reading the zone's wall.
+
+When the node next reads the list, blocked posts leave the feed, the
+page and the DNS answers, and are deleted from this node. Removing the
+entry later does not bring them back. Posts copied from peers that the
+list covers are never stored.
+
+Block lists are per node, and a block does not delete a post from
+anyone else's node. There is one way a block reaches other nodes:
+blocking a post made on this node removes it from this node's DNS
+index. Peers that copy this node then drop it, under the same
+conditions as an author's delete (see below): only if this node still
+serves other posts and the blocked post is dated at or after the oldest
+one it still serves.
 
 ## Where to read it
 
@@ -110,5 +174,5 @@ Older posts stay on peers until they age out. So do posts that roll off
 the origin's index. An empty or unreadable index applies no rule, so the
 last post left on a peer stays too.
 
-To remove a post from your own node at once, add it to the block list.
-It leaves the feed within about five minutes.
+To remove a post from your own node, add it to the block list. It
+leaves the feed within about five minutes.
