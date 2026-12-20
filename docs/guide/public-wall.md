@@ -32,8 +32,10 @@ reflects the zone only. It does not check whether UPDATE is enabled.
 
 A post is signed by the author's identity key. The node accepts it only
 from the author's own node zone, and only through a TSIG key whose scope
-covers the author's wall name. The username must be a plain registration
-name: lowercase letters, digits, `.`, `_` and `-`. Peers apply the same
+covers the author's wall name. The username must match the wall's own
+name rule, which is stricter than registration: 1 to 64 lowercase
+letters, digits, `.`, `_` and `-`, starting with a letter or digit. A
+registered name outside it (for example one with `+`) cannot post. Peers apply the same
 rule to every post they copy.
 
 ### Other nodes find your wall by your served zone

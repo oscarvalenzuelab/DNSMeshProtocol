@@ -298,7 +298,10 @@ What this does not give you:
 - **A peer cannot push a node's own posts out.** A node's own posts are
   removed only by age. Posts copied from peers are capped per peer zone
   and in total, so a peer that floods posts, even future-dated ones,
-  crowds out only its own posts and, at most, other copied posts.
+  cannot push a node's own posts out of storage or out of its DNS
+  answers. The shared feed page shows the newest posts of any origin,
+  so a flood can still fill that page until the operator blocks the
+  zone.
 - **An origin's hide or an author's delete reaches peers only in part.**
   A peer drops a post the origin stops serving only if the origin still
   serves other posts and the post is dated at or after the oldest one

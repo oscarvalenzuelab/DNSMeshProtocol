@@ -34,7 +34,7 @@ MAGIC = b"DMPWL01"
 # Wire-level ceiling in characters; the node's policy limit is lower.
 MAX_CHARS_HARD = 1000
 
-# A registration username. Wall authors must match it in full, here and on
+# The wall's username rule, stricter than registration. Authors must match it in full, here and on
 # every peer, so a name cannot carry format, bidi or separator characters.
 USERNAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
