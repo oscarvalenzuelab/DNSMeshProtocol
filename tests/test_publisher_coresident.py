@@ -96,9 +96,7 @@ class FakeCloudflare:
         params = dict(params or {})
         rows = [
             r
-            for rid, r in sorted(
-                self.records.items(), key=lambda kv: int(kv[0][3:])
-            )
+            for rid, r in sorted(self.records.items(), key=lambda kv: int(kv[0][3:]))
             if rid not in self.hidden_from_list
             and ("name" not in params or r["name"] == params["name"])
             and ("type" not in params or r["type"] == params["type"])
@@ -232,6 +230,17 @@ class TestCloudflareKeepsCoResidentRecords:
         assert pub.publish_txt_record(NAME, DMP_A) is True
         assert cf.at(NAME, "TXT") == [DMP_A]
 
+    def test_value_stored_in_quoted_form_is_recognised(self):
+        # A record added through the dashboard may hold the quoted form.
+        pub, cf = _cf()
+        cf.seed("TXT", NAME, VERIFY)
+        cf.seed("TXT", NAME, f'"{DMP_A}"')
+
+        assert pub.publish_txt_record(NAME, DMP_A, ttl=3600)
+        assert len(cf.at(NAME, "TXT")) == 2
+        assert pub.delete_txt_record(NAME, value=DMP_A)
+        assert cf.at(NAME, "TXT") == [VERIFY]
+
     def test_delete_by_value_removes_only_that_value(self):
         pub, cf = _cf()
         cf.seed("TXT", NAME, VERIFY)
@@ -341,7 +350,11 @@ class FakeRoute53:
             for k in keys[:limit]
         ]
         return self._ok(
-            {"ResourceRecordSets": out, "IsTruncated": len(keys) > limit, "MaxItems": str(limit)}
+            {
+                "ResourceRecordSets": out,
+                "IsTruncated": len(keys) > limit,
+                "MaxItems": str(limit),
+            }
         )
 
     def _change(self, params):
@@ -377,7 +390,15 @@ class FakeRoute53:
             else:
                 raise AssertionError(action)
         self.sets = staged
-        return self._ok({"ChangeInfo": {"Id": "/change/C1", "Status": "PENDING", "SubmittedAt": "2026-01-01T00:00:00Z"}})
+        return self._ok(
+            {
+                "ChangeInfo": {
+                    "Id": "/change/C1",
+                    "Status": "PENDING",
+                    "SubmittedAt": "2026-01-01T00:00:00Z",
+                }
+            }
+        )
 
 
 def _q(value: str) -> str:
