@@ -88,3 +88,11 @@ def test_vector_file_matches():
     )
     assert post.sign(crypto) == vec["wire"]
     assert WallPost.parse_and_verify(vec["wire"]) == post
+
+
+def test_shared_username_pattern():
+    from dmp.core.wall import USERNAME_RE
+
+    assert USERNAME_RE.fullmatch("alice.b-c_9")
+    for bad in ("", "al\u202eice", "al@ice", "Alice", "-a", "a" * 65, "a\n"):
+        assert not USERNAME_RE.fullmatch(bad)

@@ -78,11 +78,10 @@ def _is_public_bind(host: str) -> bool:
     return True
 
 
+from dmp.core.wall import USERNAME_RE
 from dmp.network.base import DNSRecordReader, DNSRecordStore, DNSRecordWriter
 from dmp.server.metrics import REGISTRY
 from dmp.server.rate_limit import RateLimit, TokenBucketLimiter
-
-_WALL_USER_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 log = logging.getLogger(__name__)
 
@@ -498,7 +497,7 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         if blocked is not None:
             return blocked
         raw = (parse_qs(query).get("user") or [""])[0].strip().lower()
-        user = raw if _WALL_USER_RE.match(raw) else None
+        user = raw if USERNAME_RE.fullmatch(raw) else None
         used = None
         if user is not None:
             now = int(time.time())

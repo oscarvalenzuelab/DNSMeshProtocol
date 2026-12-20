@@ -61,6 +61,7 @@ import dns.rrset
 import dns.tsig
 
 from dmp.core.wall import (
+    USERNAME_RE,
     WallPost,
     text_problem,
     wall_index_name,
@@ -949,6 +950,8 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             post = WallPost.parse_and_verify(value)
             if (
                 post is None
+                or not zone_text
+                or USERNAME_RE.fullmatch(post.username) is None
                 or post.ed25519_spk.hex() != spk_hex
                 or post.username != username
                 or post.zone != zone_text

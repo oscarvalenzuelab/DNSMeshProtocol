@@ -357,3 +357,90 @@ def test_uncached_author_with_several_posts_looked_up_once_per_tick(store, reade
     _worker(store, reader, [PEER], identity_cache_seconds=0).tick_once(NOW)
     assert reader.calls.count(identity_domain("alice", PEER)) == 1
     assert len(store.list_feed(NOW)) == 2
+
+
+def _stored(store):
+    return store._conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+
+
+@pytest.fixture
+def blocked_store(tmp_path):
+    bl = tmp_path / "block.txt"
+    s = WallStore(
+        str(tmp_path / "wall.db"),
+        max_age_seconds=2592000,
+        feed_size=50,
+        blocklist_path=str(bl),
+    )
+    yield s, bl
+    s.close()
+
+
+def test_blocked_author_is_never_stored(blocked_store, reader):
+    store, bl = blocked_store
+    bl.write_text(f"author:alice@{PEER}\n")
+    store.sweep(NOW)
+    _publish_identity(reader, ALICE)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE)]
+    _worker(store, reader, [PEER]).tick_once(NOW)
+    assert _stored(store) == 0
+
+
+def test_blocked_zone_is_not_fetched(blocked_store, reader):
+    store, bl = blocked_store
+    bl.write_text(f"zone:{PEER}\n")
+    _publish_identity(reader, ALICE)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE)]
+    _worker(store, reader, [PEER]).tick_once(NOW)
+    assert reader.calls == []
+    assert _stored(store) == 0
+
+
+def test_expired_post_is_never_stored(reader, tmp_path):
+    store = WallStore(str(tmp_path / "w.db"), max_age_seconds=1000, feed_size=50)
+    try:
+        _publish_identity(reader, ALICE)
+        reader.records[wall_index_name(PEER)] = [
+            _post(ALICE, ts=NOW - 1001, text="old"),
+            _post(ALICE, ts=NOW - 10, text="new"),
+        ]
+        _worker(store, reader, [PEER]).tick_once(NOW)
+        assert _stored(store) == 1
+        assert [r.text for r in store.list_feed(NOW)] == ["new"]
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("username", ["al\u202eice", "al@ice", "Alice"])
+def test_remote_username_must_be_a_registration_name(store, reader, username):
+    _publish_identity(reader, ALICE, username=username)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE, username=username)]
+    _worker(store, reader, [PEER]).tick_once(NOW)
+    assert _stored(store) == 0
+
+
+def test_remote_empty_username_dropped(store, reader):
+    # The encoder refuses an empty name, so build the body by hand.
+    import base64
+
+    from dmp.core.wall import MAGIC
+
+    spk = ALICE.get_signing_public_key_bytes()
+    zone = PEER.encode()
+    text = b"hi"
+    body = (
+        MAGIC
+        + (999).to_bytes(16, "big")
+        + (NOW - 60).to_bytes(8, "big")
+        + b"\x00"
+        + bytes([len(zone)])
+        + zone
+        + spk
+        + len(text).to_bytes(2, "big")
+        + text
+    )
+    wire = RECORD_PREFIX + base64.b64encode(body + ALICE.sign_data(body)).decode()
+    assert WallPost.parse_and_verify(wire).username == ""
+    reader.records[wall_index_name(PEER)] = [wire]
+    _worker(store, reader, [PEER]).tick_once(NOW)
+    assert _stored(store) == 0

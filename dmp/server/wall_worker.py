@@ -3,9 +3,13 @@
 Every peer is untrusted. A post from zone Z is stored only when:
 
   - it parses and its signature verifies against its embedded key;
+  - its username is a registration name (``USERNAME_RE``);
   - its author is in Z (``post.zone == Z``), so a peer can speak only for
     its own users;
-  - it is not dated more than ``FUTURE_SKEW_SECONDS`` ahead;
+  - it is not dated more than ``FUTURE_SKEW_SECONDS`` ahead, nor older than
+    the store's max age;
+  - the node's block list does not cover it (a zone on the block list is
+    not fetched at all);
   - its text passes ``text_problem`` at the wire ceiling;
   - its key equals the key in the author's identity record, read from
     ``identity_domain(username, Z)`` and signed by that same key, with a
@@ -28,7 +32,13 @@ import time
 from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from dmp.core.identity import IdentityRecord, identity_domain
-from dmp.core.wall import MAX_CHARS_HARD, WallPost, text_problem, wall_index_name
+from dmp.core.wall import (
+    MAX_CHARS_HARD,
+    USERNAME_RE,
+    WallPost,
+    text_problem,
+    wall_index_name,
+)
 from dmp.server.wall_store import WallStore
 
 log = logging.getLogger(__name__)
@@ -138,6 +148,9 @@ class WallWorker:
             zone = _norm_zone(raw) if isinstance(raw, str) else ""
             if not zone or zone == self._own_zone or zone in done:
                 continue
+            if self._store.is_zone_blocked(zone):
+                done.add(zone)
+                continue
             done.add(zone)
             try:
                 added += self._fetch_zone(zone, now_i)
@@ -166,10 +179,16 @@ class WallWorker:
             post = WallPost.parse_and_verify(wire)
             if post is None:
                 continue
-            if post.zone != zone:
+            if not post.zone or post.zone != zone:
+                continue
+            if USERNAME_RE.fullmatch(post.username) is None:
                 continue
             present.add((post.username, post.zone, post.post_id_hex))
             if post.ts > now + FUTURE_SKEW_SECONDS:
+                continue
+            if post.ts < now - self._store.max_age_seconds:
+                continue
+            if self._store.is_blocked(post, origin=zone):
                 continue
             if text_problem(post.text, MAX_CHARS_HARD) is not None:
                 continue

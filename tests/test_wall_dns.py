@@ -655,3 +655,16 @@ def test_key_scope_binds_wall_writes_even_with_open_authorizer(
     assert rc_add == dns.rcode.REFUSED
     assert rc_del == dns.rcode.REFUSED
     assert wall_store.list_feed(int(time.time())) == []
+
+
+def test_post_with_bidi_username_refused(record_store, keystore, wall_store):
+    name = "al\u202eice"
+    key = _key(keystore, name, ALICE, name="bidi")
+    wire = _wire(ALICE, username=name)
+    server = _start(record_store, keystore, wall_store=wall_store)
+    try:
+        rc = _send(server, _update(key, adds=[(wall_rrset_name(name, ZONE), wire)]))
+    finally:
+        server.stop()
+    assert rc == dns.rcode.REFUSED
+    assert wall_store.list_feed(int(time.time())) == []

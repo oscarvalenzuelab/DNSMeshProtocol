@@ -21,6 +21,7 @@ sig = Ed25519 signature over body (64 bytes).
 from __future__ import annotations
 
 import base64
+import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Optional
@@ -32,6 +33,10 @@ RECORD_PREFIX = "v=dmp1;t=wall;d="
 MAGIC = b"DMPWL01"
 # Wire-level ceiling in characters; the node's policy limit is lower.
 MAX_CHARS_HARD = 1000
+
+# A registration username. Wall authors must match it in full, here and on
+# every peer, so a name cannot carry format, bidi or separator characters.
+USERNAME_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 
 _SIG_LEN = 64
 _POST_ID_LEN = 16

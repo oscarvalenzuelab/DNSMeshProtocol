@@ -20,6 +20,12 @@ logger = logging.getLogger(__name__)
 
 _SCHEMA_VERSION = 3
 _LOG_WINDOW_SECONDS = 86400
+# Most peer zones whose posts are kept. Remote rows are capped at
+# feed_size per origin and feed_size * this overall.
+MAX_PEER_ORIGINS = 25
+# Largest set of TXT values one wall answer carries, so it fits a DNS
+# message.
+WALL_ANSWER_BYTE_BUDGET = 48000
 
 _SCHEMA_V3 = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -55,6 +61,18 @@ def _owner_of(username: str, zone: str) -> str:
     return _norm(wall_rrset_name(username, zone))
 
 
+def _within_budget(rows: Sequence["WallRow"], byte_budget: int) -> List[str]:
+    """Wires of ``rows`` in order, stopping before ``byte_budget`` is passed."""
+    out: List[str] = []
+    total = 0
+    for r in rows:
+        if total + len(r.wire) > byte_budget:
+            break
+        out.append(r.wire)
+        total += len(r.wire)
+    return out
+
+
 @dataclass(frozen=True)
 class WallRow:
     post_id: str
@@ -81,6 +99,7 @@ class WallStore:
         self._blocklist_path = blocklist_path
         self._blocked_ids: Set[str] = set()
         self._blocked_authors: Set[str] = set()
+        self._blocked_zones: Set[str] = set()
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -106,6 +125,10 @@ class WallStore:
             self._conn.executescript(_SCHEMA_V3)
             self._conn.execute("PRAGMA user_version = 3")
 
+    @property
+    def max_age_seconds(self) -> int:
+        return self._max_age
+
     # ------------------------------------------------------------------
     # block list
     # ------------------------------------------------------------------
@@ -113,6 +136,7 @@ class WallStore:
     def _load_blocklist(self) -> None:
         ids: Set[str] = set()
         authors: Set[str] = set()
+        zones: Set[str] = set()
         path = self._blocklist_path
         if path and os.path.exists(path):
             try:
@@ -131,16 +155,31 @@ class WallStore:
                     continue
                 if entry.startswith("author:"):
                     authors.add(entry[len("author:") :].strip().lower())
+                elif entry.startswith("zone:"):
+                    zone = _norm(entry[len("zone:") :])
+                    if zone:
+                        zones.add(zone)
                 else:
                     ids.add(entry.lower())
         self._blocked_ids = ids
         self._blocked_authors = authors
+        self._blocked_zones = zones
 
-    def _blocked(self, post_id: str, author: str) -> bool:
-        return post_id in self._blocked_ids or author.lower() in self._blocked_authors
+    def _blocked(self, post_id: str, author: str, zone: str, origin: str) -> bool:
+        return (
+            post_id in self._blocked_ids
+            or author.lower() in self._blocked_authors
+            or _norm(zone) in self._blocked_zones
+            or _norm(origin) in self._blocked_zones
+        )
 
-    def is_blocked(self, post: WallPost) -> bool:
-        return self._blocked(post.post_id_hex, post.author)
+    def is_blocked(self, post: WallPost, origin: str = "") -> bool:
+        """True when the block list covers ``post`` (by id, author, its
+        zone, or the ``origin`` zone that served it)."""
+        return self._blocked(post.post_id_hex, post.author, post.zone, origin)
+
+    def is_zone_blocked(self, zone: str) -> bool:
+        return _norm(zone) in self._blocked_zones
 
     # ------------------------------------------------------------------
     # writes
@@ -268,59 +307,96 @@ class WallStore:
         """
         added = 0
         with self._lock:
-            for post, wire in posts:
-                cur = self._conn.execute(
-                    """INSERT OR IGNORE INTO posts
-                       (post_id, username, zone, owner, origin, ts, text,
-                        wire, received_at, local)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
-                    (
-                        post.post_id_hex,
-                        post.username,
-                        post.zone,
-                        _owner_of(post.username, post.zone),
-                        origin_zone,
-                        int(post.ts),
-                        post.text,
-                        wire,
-                        int(now),
-                    ),
-                )
-                added += cur.rowcount
-            if posts and apply_absence:
-                keep = {(p.username, p.zone, p.post_id_hex) for p, _ in posts}
-                if present is not None:
-                    keep |= set(present)
-                oldest = min(int(p.ts) for p, _ in posts)
-                rows = self._conn.execute(
-                    "SELECT rowid, username, zone, post_id FROM posts "
-                    "WHERE local = 0 AND origin = ? AND ts >= ?",
-                    (origin_zone, oldest),
-                ).fetchall()
-                gone = [(r[0],) for r in rows if (r[1], r[2], r[3]) not in keep]
-                self._conn.executemany("DELETE FROM posts WHERE rowid = ?", gone)
-            self._conn.commit()
+            try:
+                for post, wire in posts:
+                    cur = self._conn.execute(
+                        """INSERT OR IGNORE INTO posts
+                           (post_id, username, zone, owner, origin, ts, text,
+                            wire, received_at, local)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                        (
+                            post.post_id_hex,
+                            post.username,
+                            post.zone,
+                            _owner_of(post.username, post.zone),
+                            origin_zone,
+                            int(post.ts),
+                            post.text,
+                            wire,
+                            int(now),
+                        ),
+                    )
+                    added += cur.rowcount
+                if posts and apply_absence:
+                    keep = {(p.username, p.zone, p.post_id_hex) for p, _ in posts}
+                    if present is not None:
+                        keep |= set(present)
+                    oldest = min(int(p.ts) for p, _ in posts)
+                    rows = self._conn.execute(
+                        "SELECT rowid, username, zone, post_id FROM posts "
+                        "WHERE local = 0 AND origin = ? AND ts >= ?",
+                        (origin_zone, oldest),
+                    ).fetchall()
+                    gone = [(r[0],) for r in rows if (r[1], r[2], r[3]) not in keep]
+                    self._conn.executemany("DELETE FROM posts WHERE rowid = ?", gone)
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
         return added
 
     def sweep(self, now: int) -> int:
+        """Reload the block list and apply retention.
+
+        Every row older than max_age goes. Blocked rows go, so they never
+        hold a place. Local rows are removed by age only, never by count,
+        so no peer can push this node's own posts out. Remote rows are
+        capped at feed_size per origin, then feed_size * MAX_PEER_ORIGINS
+        overall, newest kept.
+        """
         with self._lock:
-            self._load_blocklist()
-            cur = self._conn.execute(
-                "DELETE FROM posts WHERE ts < ?", (int(now) - self._max_age,)
-            )
-            removed = cur.rowcount
-            cur = self._conn.execute(
-                """DELETE FROM posts WHERE rowid NOT IN (
-                       SELECT rowid FROM posts
-                       ORDER BY ts DESC, post_id DESC LIMIT ?)""",
-                (self._feed_size,),
-            )
-            removed += cur.rowcount
-            self._conn.execute(
-                "DELETE FROM post_log WHERE ts < ?",
-                (int(now) - _LOG_WINDOW_SECONDS,),
-            )
-            self._conn.commit()
+            try:
+                self._load_blocklist()
+                cur = self._conn.execute(
+                    "DELETE FROM posts WHERE ts < ?", (int(now) - self._max_age,)
+                )
+                removed = cur.rowcount
+                rows = self._conn.execute(
+                    "SELECT rowid, post_id, username, zone, origin FROM posts"
+                ).fetchall()
+                blocked = [
+                    (r[0],)
+                    for r in rows
+                    if self._blocked(r[1], f"{r[2]}@{r[3]}", r[3], r[4])
+                ]
+                self._conn.executemany("DELETE FROM posts WHERE rowid = ?", blocked)
+                removed += len(blocked)
+                cur = self._conn.execute(
+                    """DELETE FROM posts WHERE local = 0 AND rowid IN (
+                           SELECT rowid FROM (
+                               SELECT rowid, ROW_NUMBER() OVER (
+                                   PARTITION BY origin
+                                   ORDER BY ts DESC, post_id DESC) AS rn
+                               FROM posts WHERE local = 0)
+                           WHERE rn > ?)""",
+                    (self._feed_size,),
+                )
+                removed += cur.rowcount
+                cur = self._conn.execute(
+                    """DELETE FROM posts WHERE local = 0 AND rowid NOT IN (
+                           SELECT rowid FROM posts WHERE local = 0
+                           ORDER BY ts DESC, post_id DESC LIMIT ?)""",
+                    (self._feed_size * MAX_PEER_ORIGINS,),
+                )
+                removed += cur.rowcount
+                self._conn.execute(
+                    "DELETE FROM post_log WHERE ts < ?",
+                    (int(now) - _LOG_WINDOW_SECONDS,),
+                )
+                self._conn.commit()
+            except BaseException:
+                self._conn.rollback()
+                raise
             return removed
 
     # ------------------------------------------------------------------
@@ -347,7 +423,7 @@ class WallStore:
         out: List[WallRow] = []
         for pid, user, zone, origin, ts, text, wire, local in fetched:
             author = f"{user}@{zone}"
-            if self._blocked(pid, author):
+            if self._blocked(pid, author, zone, origin):
                 continue
             out.append(WallRow(pid, author, origin, int(ts), text, wire, bool(local)))
         return out
@@ -361,7 +437,7 @@ class WallStore:
             "local = 1 AND username = ? AND zone = ? AND ts >= ?",
             (username, zone, int(now) - self._max_age),
         )
-        return [r.wire for r in rows]
+        return _within_budget(rows, WALL_ANSWER_BYTE_BUDGET)
 
     def local_author_for_owner(self, owner: str, zone: str) -> Optional[str]:
         """Username of the local author in ``zone`` whose wall name is ``owner``."""
@@ -373,19 +449,14 @@ class WallStore:
             ).fetchone()
         return row[0] if row else None
 
-    def index_wires(self, zone: str, now: int, byte_budget: int = 48000) -> List[str]:
+    def index_wires(
+        self, zone: str, now: int, byte_budget: int = WALL_ANSWER_BYTE_BUDGET
+    ) -> List[str]:
         rows = self._rows(
             "local = 1 AND zone = ? AND ts >= ?",
             (zone, int(now) - self._max_age),
         )
-        out: List[str] = []
-        total = 0
-        for r in rows[: self._feed_size]:
-            if total + len(r.wire) > byte_budget:
-                break
-            out.append(r.wire)
-            total += len(r.wire)
-        return out
+        return _within_budget(rows[: self._feed_size], byte_budget)
 
     def close(self) -> None:
         with self._lock:

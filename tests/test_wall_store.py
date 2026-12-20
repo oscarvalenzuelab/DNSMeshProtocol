@@ -354,3 +354,130 @@ def test_absence_rule_can_be_skipped(make):
     s.ingest_remote("peer.test", [(a, wa), (b, wb)], NOW)
     s.ingest_remote("peer.test", [(a, wa)], NOW, apply_absence=False)
     assert len(s.list_feed(NOW)) == 2
+
+
+def _stored(s):
+    return s._conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
+
+
+def test_remote_flood_never_sweeps_local_posts(make, tmp_path):
+    """A peer serving many future-dated posts must not push this node's own
+    posts out of its store, its per-author answer or its index."""
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(feed_size=3, max_age_seconds=30 * 86400, blocklist_path=str(bl))
+    home = "home.example"
+    lp, lw = _mk(1, NOW - 60, username="alice", zone=home)
+    s.add_local(lp, lw, NOW)
+    evil = [
+        _mk(10 + i, NOW + 299, username=f"spam{i}", zone="evil.example")
+        for i in range(50)
+    ]
+    s.ingest_remote("evil.example", evil, NOW)
+    other = [
+        _mk(100 + i, NOW - 3600 - i, username="bob", zone="ok.example")
+        for i in range(50)
+    ]
+    s.ingest_remote("ok.example", other, NOW)
+    bl.write_text("".join(f"author:spam{i}@evil.example\n" for i in range(50)))
+    s.sweep(NOW)
+    assert lp.post_id_hex in [r.post_id for r in s.list_feed(NOW)]
+    assert s.local_wires_for("alice", home, NOW) == [lw]
+    assert s.index_wires(home, NOW) == [lw]
+    assert (
+        s._conn.execute(
+            "SELECT COUNT(*) FROM posts WHERE origin = 'evil.example'"
+        ).fetchone()[0]
+        == 0
+    )
+
+
+def test_sweep_never_count_caps_local_posts(make):
+    s = make(feed_size=2)
+    posts = [_mk(i, NOW - 10 - i) for i in range(1, 6)]
+    for p, w in posts:
+        s.add_local(p, w, NOW)
+    s.sweep(NOW)
+    assert len(s.local_wires_for("alice", "example.com", NOW)) == 5
+    assert len(s.list_feed(NOW)) == 2
+
+
+def test_sweep_caps_remote_per_origin_and_overall(make):
+    s = make(feed_size=2)
+    n = 0
+    for o in range(30):
+        zone = f"z{o}.test"
+        batch = []
+        for i in range(3):
+            n += 1
+            batch.append(_mk(n % 256, NOW - n, username=f"u{n}", zone=zone))
+        s.ingest_remote(zone, batch, NOW)
+    s.sweep(NOW)
+    per_origin = s._conn.execute(
+        "SELECT MAX(c) FROM (SELECT COUNT(*) c FROM posts GROUP BY origin)"
+    ).fetchone()[0]
+    assert per_origin == 2
+    assert _stored(s) == 2 * 25
+
+
+def test_sweep_deletes_blocked_rows(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(blocklist_path=str(bl))
+    a, wa = _mk(1, NOW - 5, username="bob", zone="peer.test")
+    b, wb = _mk(2, NOW - 4, username="carol", zone="peer.test")
+    s.ingest_remote("peer.test", [(a, wa), (b, wb)], NOW)
+    bl.write_text(f"author:bob@peer.test\n{b.post_id_hex}\n")
+    s.sweep(NOW)
+    assert _stored(s) == 0
+
+
+def test_zone_block_hides_by_origin_or_author_zone(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("zone:Bad.Test.\n")
+    s = make(blocklist_path=str(bl))
+    by_zone, w1 = _mk(1, NOW - 5, username="bob", zone="bad.test")
+    # Served by bad.test but naming good.test: hidden by its origin.
+    by_origin, w2 = _mk(2, NOW - 4, username="carol", zone="good.test")
+    fine, w3 = _mk(3, NOW - 3, username="dave", zone="good.test")
+    s.ingest_remote("bad.test", [(by_zone, w1)], NOW)
+    s.ingest_remote("bad.test", [(by_origin, w2)], NOW, apply_absence=False)
+    s.ingest_remote("good.test", [(fine, w3)], NOW)
+    assert s.is_zone_blocked("bad.test")
+    assert s.is_blocked(by_zone)
+    assert [r.post_id for r in s.list_feed(NOW)] == [fine.post_id_hex]
+
+
+def test_max_age_is_readable(make):
+    assert make(max_age_seconds=1234).max_age_seconds == 1234
+
+
+def test_ingest_remote_rolls_back_on_error(make):
+    s = make()
+    good, wg = _mk(1, NOW - 5, username="bob", zone="peer.test")
+    bad, wb = _mk(2, NOW - 4, username="bob", zone="peer.test")
+    bad = WallPost(
+        post_id=bad.post_id,
+        ts="not a number",
+        username=bad.username,
+        zone=bad.zone,
+        ed25519_spk=bad.ed25519_spk,
+        text=bad.text,
+    )
+    with pytest.raises(ValueError):
+        s.ingest_remote("peer.test", [(good, wg), (bad, wb)], NOW)
+    # A later commit on the same connection must not carry the half batch.
+    lp, lw = _mk(3, NOW - 3)
+    s.add_local(lp, lw, NOW)
+    assert [r.post_id for r in s.list_feed(NOW)] == [lp.post_id_hex]
+
+
+def test_local_wires_for_is_byte_bounded(make):
+    s = make(feed_size=50)
+    text = "\U0001f600" * 280
+    for i in range(50):
+        p, w = _mk(i + 1, NOW - i, text=text)
+        s.add_local(p, w, NOW)
+    wires = s.local_wires_for("alice", "example.com", NOW)
+    assert wires
+    assert sum(len(w) for w in wires) <= 48000
