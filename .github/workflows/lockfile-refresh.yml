@@ -29,6 +29,8 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
+      # To dispatch CI and security on the refresh branch, below.
+      actions: write
     steps:
       - uses: actions/checkout@v7
 
@@ -63,6 +65,7 @@ jobs:
             --generate-hashes requirements.txt -o requirements-node.lock
 
       - name: Open a pull request if anything moved
+        id: cpr
         uses: peter-evans/create-pull-request@v8
         with:
           branch: deps/lockfile-refresh
@@ -82,6 +85,29 @@ jobs:
             The `lockfiles match their requirements` check in the `security`
             workflow fails when a pin falls below a declared floor, which is
             the drift this refresh exists to clear.
+
+            `CI` and `security` are dispatched on this branch by the refresh,
+            so their results are the `workflow_dispatch` runs. The
+            `pull_request` runs of a pull request authored by github-actions
+            are held for approval and never execute.
+
+      - name: Run the pull request's checks
+        # The pull_request runs of this pull request are held for approval,
+        # because github-actions authored it, so they never execute and the
+        # refresh cannot be gated (#207; #204 sat five weeks that way with the
+        # fix #206 was red for). A workflow_dispatch run started with
+        # GITHUB_TOKEN does execute, on the branch head, and shows on the pull
+        # request. tests/test_lockfile_refresh_gate.py keeps this list equal to
+        # the workflows with a pull_request trigger.
+        if: >-
+          steps.cpr.outputs.pull-request-operation == 'created' ||
+          steps.cpr.outputs.pull-request-operation == 'updated'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          BRANCH: deps/lockfile-refresh
+        run: |
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
+          gh workflow run security.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f gate=true
 
   report:
     name: report an unattended failure
