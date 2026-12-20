@@ -295,21 +295,25 @@ What this does not give you:
   every other node that holds it, except that blocking a post made on
   this node drops it from this node's index, so peers that copy this
   node drop it under the absence rule below.
-- **A peer cannot push a node's own posts out.** A node's own posts are
-  removed only by age. Posts copied from peers are capped per peer zone
+- **A peer cannot push a node's own posts out.** A node's own posts
+  leave only by age or by their author's delete. Posts copied from peers are capped per peer zone
   and in total, so a peer that floods posts, even future-dated ones,
   cannot push a node's own posts out of storage or out of its DNS
   answers. The shared feed page shows the newest posts of any origin,
   so a flood can still fill that page until the operator blocks the
   zone.
 - **An origin's hide or an author's delete reaches peers only in part.**
-  A peer drops a post the origin stops serving only if the origin still
-  serves other posts and the post is dated after the oldest one the
-  origin still serves. Older posts, posts that roll off the origin's
-  index, and posts dated in the same second as the oldest one served,
-  stay on peers until they age out. An empty or
-  unreadable index applies no such rule, so the last remaining post on a
-  peer stays too. A failed read never removes anything.
+  Under the absence rule, a peer drops a post the origin stops serving
+  only if the origin still serves other posts and the post is dated
+  after the oldest one the origin still serves. The rule does not drop
+  older posts, posts that roll off the origin's index, or posts dated in
+  the same second as the oldest one served; an empty or unreadable index
+  applies no rule at all. Separately from that rule, a peer's own caps,
+  block list and age limit can remove any copied post. A failed read
+  never removes anything.
+- **A block takes effect within seconds, on fresh answers.** Answers
+  already handed out can be cached: the HTTP feed for 30 seconds and
+  DNS answers for their 300-second TTL.
 - **A signature proves the author's key, not the person.** Publishing
   on the author's own node needs two things: the author's identity
   signing key, and an active TSIG key scoped to the author's wall name.
@@ -317,9 +321,11 @@ What this does not give you:
   but cannot submit them to the author's node. Peers accept such a
   forged post only if it is served from the author's own zone, so it
   reaches other nodes only if whoever serves that zone publishes it.
-  A peer trusts a cached identity key for at most one fetch interval
-  (300 seconds), so after the author rotates that key, posts signed
-  with the old one stop being accepted within that time.
+  A peer reads the author's current identity record before it accepts
+  any new post from them, so once the author rotates that key, posts
+  signed with the old one are not accepted. If the newest identity
+  records tie on timestamp with different keys, the peer accepts no new
+  post from that author until the tie is resolved.
 - **Spam is limited, not prevented.** Each node sets a daily limit per
   user, a length cap and a posting mode. Peers also cap how much one
   zone can cost a node per cycle.

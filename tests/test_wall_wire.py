@@ -96,3 +96,19 @@ def test_shared_username_pattern():
     assert USERNAME_RE.fullmatch("alice.b-c_9")
     for bad in ("", "al\u202eice", "al@ice", "Alice", "-a", "a" * 65, "a\n"):
         assert not USERNAME_RE.fullmatch(bad)
+
+
+def test_codec_enforces_character_ceiling(monkeypatch):
+    from dmp.core import wall
+
+    crypto = DMPCrypto.from_private_bytes(bytes.fromhex("11" * 32))
+    assert WallPost.parse_and_verify(
+        _post(crypto, "x" * wall.MAX_CHARS_HARD).sign(crypto)
+    )
+    with pytest.raises(ValueError):
+        _post(crypto, "x" * (wall.MAX_CHARS_HARD + 1)).sign(crypto)
+    # A wire made by a codec with a higher ceiling does not parse.
+    with monkeypatch.context() as m:
+        m.setattr(wall, "MAX_CHARS_HARD", 2000)
+        long_wire = _post(crypto, "x" * 1500).sign(crypto)
+    assert WallPost.parse_and_verify(long_wire) is None

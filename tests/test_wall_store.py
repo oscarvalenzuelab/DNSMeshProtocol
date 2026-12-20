@@ -1,3 +1,4 @@
+import os
 import sqlite3
 import threading
 
@@ -640,3 +641,265 @@ def test_absence_rule_keeps_rows_tied_at_oldest_ts(make):
     s.ingest_remote("peer.test", [(b, wb), (d, wd)], NOW)
     ids = {r.post_id for r in s.list_feed(NOW)}
     assert ids == {a.post_id_hex, b.post_id_hex, d.post_id_hex}
+
+
+def test_add_local_batch_conflicting_wires_in_one_batch_refused(make):
+    s = make()
+    p1, w1 = _mk(1, NOW - 5, text="first")
+    p2, w2 = _mk(1, NOW - 5, text="second")
+    assert w1 != w2
+    assert not s.add_local_batch(
+        "alice", "example.com", [(p1, w1), (p2, w2)], NOW, daily_limit=5
+    )
+    assert s.list_feed(NOW) == []
+    # The same wire twice is an idempotent retry.
+    assert s.add_local_batch(
+        "alice", "example.com", [(p1, w1), (p1, w1)], NOW, daily_limit=5
+    )
+    assert [r.wire for r in s.list_feed(NOW)] == [w1]
+
+
+def test_add_local_batch_conflict_with_stored_row_refused(make):
+    s = make()
+    p1, w1 = _mk(1, NOW - 5, text="first")
+    p2, w2 = _mk(1, NOW - 5, text="second")
+    q, wq = _mk(2, NOW - 5)
+    assert s.add_local_batch("alice", "example.com", [(p1, w1)], NOW, daily_limit=5)
+    assert not s.add_local_batch(
+        "alice", "example.com", [(q, wq), (p2, w2)], NOW, daily_limit=5
+    )
+    assert [r.wire for r in s.list_feed(NOW)] == [w1]
+    assert s.add_local_batch("alice", "example.com", [(p1, w1)], NOW, daily_limit=5)
+
+
+def test_reused_remote_id_replaces_stored_wire_for_that_origin_only(make):
+    s = make()
+    a, wa = _mk(9, NOW - 50, username="bob", zone="peer.test", text="deleted")
+    b, wb = _mk(9, NOW - 40, username="bob", zone="peer.test", text="corrected")
+    s.ingest_remote("peer.test", [(a, wa)], NOW)
+    # Another origin cannot overwrite peer.test's row.
+    s.ingest_remote("other.test", [(b, wb)], NOW)
+    assert [r.text for r in s.list_feed(NOW)] == ["deleted"]
+    s.ingest_remote("peer.test", [(b, wb)], NOW)
+    rows = s.list_feed(NOW)
+    assert [(r.text, r.wire, r.ts) for r in rows] == [("corrected", wb, NOW - 40)]
+
+
+def test_reused_remote_id_never_replaces_local_row(make):
+    s = make()
+    a, wa = _mk(9, NOW - 50, text="mine")
+    b, wb = _mk(9, NOW - 40, text="theirs")
+    s.add_local(a, wa, NOW)
+    s.ingest_remote("example.com", [(b, wb)], NOW)
+    assert [r.wire for r in s.list_feed(NOW)] == [wa]
+
+
+def _fail_path(monkeypatch, path, *, stat=True):
+    import builtins
+
+    real_open, real_stat = builtins.open, os.stat
+
+    def bad_open(file, *a, **kw):
+        if str(file) == str(path):
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_open(file, *a, **kw)
+
+    def bad_stat(file, *a, **kw):
+        if str(file) == str(path):
+            raise PermissionError(13, "Permission denied", str(file))
+        return real_stat(file, *a, **kw)
+
+    monkeypatch.setattr(builtins, "open", bad_open)
+    if stat:
+        monkeypatch.setattr(os, "stat", bad_stat)
+
+
+def test_blocklist_permission_error_keeps_previous_list(make, tmp_path, monkeypatch):
+    from dmp.server import wall_store as ws
+
+    monkeypatch.setattr(ws, "_BLOCKLIST_CHECK_SECONDS", 0.0)
+    bl = tmp_path / "block.txt"
+    p, w = _mk(1, NOW - 5)
+    bl.write_text(p.post_id_hex + "\n")
+    s = make(blocklist_path=str(bl))
+    s.add_local(p, w, NOW)
+    with monkeypatch.context() as m:
+        _fail_path(m, bl)
+        s.sweep(NOW)
+        assert s.list_feed(NOW) == []
+    assert s.list_feed(NOW) == []
+
+
+def test_blocklist_failed_read_is_retried(make, tmp_path, monkeypatch):
+    from dmp.server import wall_store as ws
+
+    monkeypatch.setattr(ws, "_BLOCKLIST_CHECK_SECONDS", 0.0)
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(blocklist_path=str(bl))
+    p, w = _mk(1, NOW - 5)
+    s.add_local(p, w, NOW)
+    bl.write_text(p.post_id_hex + "\n")
+    with monkeypatch.context() as m:
+        # The file changed but cannot be opened: the old list stays.
+        _fail_path(m, bl, stat=False)
+        assert len(s.list_feed(NOW)) == 1
+    # Readable again, unchanged on disk: the next read loads it.
+    assert s.list_feed(NOW) == []
+
+
+def test_blocklist_removed_file_clears_list(make, tmp_path, monkeypatch):
+    from dmp.server import wall_store as ws
+
+    monkeypatch.setattr(ws, "_BLOCKLIST_CHECK_SECONDS", 0.0)
+    bl = tmp_path / "block.txt"
+    p, w = _mk(1, NOW - 5)
+    bl.write_text(p.post_id_hex + "\n")
+    s = make(blocklist_path=str(bl))
+    s.add_local(p, w, NOW)
+    assert s.list_feed(NOW) == []
+    bl.unlink()
+    s.sweep(NOW)
+    assert len(s.list_feed(NOW)) == 1
+
+
+def test_ingest_rechecks_block_list(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(blocklist_path=str(bl))
+    a, wa = _mk(1, NOW - 5, username="bob", zone="peer.test")
+    bl.write_text("zone:peer.test\n")
+    st = os.stat(bl)
+    os.utime(bl, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    # Within the read throttle window, but ingest checks the file itself.
+    s.ingest_remote("peer.test", [(a, wa)], NOW)
+    assert _stored(s) == 0
+
+
+def test_ingest_drops_blocked_rows_before_capping(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(feed_size=2, blocklist_path=str(bl))
+    a, wa = _mk(1, NOW - 10, username="bob", zone="peer.test")
+    b, wb = _mk(2, NOW - 20, username="bob", zone="peer.test")
+    c, wc = _mk(3, NOW - 30, username="bob", zone="peer.test")
+    s.ingest_remote("peer.test", [(a, wa), (b, wb)], NOW, apply_absence=False)
+    bl.write_text(f"post:bob@peer.test:{a.post_id_hex}\n")
+    st = os.stat(bl)
+    os.utime(bl, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    s.ingest_remote("peer.test", [(c, wc)], NOW, apply_absence=False)
+    ids = {r[0] for r in s._conn.execute("SELECT post_id FROM posts").fetchall()}
+    assert ids == {b.post_id_hex, c.post_id_hex}
+
+
+class _FetchSpy:
+    """Counts rows the store pulls out of sqlite."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.rows = 0
+
+    def execute(self, sql, *args):
+        cur = self._conn.execute(sql, *args)
+        spy = self
+
+        class _Cur:
+            def fetchall(self):
+                out = cur.fetchall()
+                spy.rows += len(out)
+                return out
+
+            def fetchone(self):
+                out = cur.fetchone()
+                spy.rows += out is not None
+                return out
+
+            def __iter__(self):
+                for row in cur:
+                    spy.rows += 1
+                    yield row
+
+            def __getattr__(self, name):
+                return getattr(cur, name)
+
+        return _Cur()
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def _bulk_local(s, n, zone="example.com"):
+    s._conn.executemany(
+        "INSERT INTO posts (post_id, username, zone, owner, origin, ts, text, "
+        "wire, received_at, local) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)",
+        [
+            (
+                f"{i:032x}",
+                f"u{i % 7}",
+                zone,
+                wall_rrset_name(f"u{i % 7}", zone),
+                zone,
+                NOW - 1 - (i // 3),
+                f"t{i}",
+                f"w{i:06d}",
+                NOW,
+            )
+            for i in range(n)
+        ],
+    )
+    s._conn.commit()
+
+
+def test_feed_and_index_reads_are_bounded(make):
+    s = make(max_age_seconds=100000)
+    _bulk_local(s, 5000)
+    expected = s._conn.execute(
+        "SELECT post_id FROM posts ORDER BY ts DESC, post_id DESC LIMIT 50"
+    ).fetchall()
+    real = s._conn
+    spy = _FetchSpy(real)
+    s._conn = spy
+    try:
+        feed = s.list_feed(NOW)
+        assert [r.post_id for r in feed] == [e[0] for e in expected]
+        assert spy.rows <= 500
+        spy.rows = 0
+        assert len(s.index_wires("example.com", NOW)) == 50
+        assert spy.rows <= 500
+        spy.rows = 0
+        wires = s.local_wires_for(
+            "u0",
+            "example.com",
+            NOW,
+        )
+        assert wires and spy.rows <= 2000
+    finally:
+        s._conn = real
+
+
+def test_paged_reads_skip_blocked_and_keep_ties(make, tmp_path, monkeypatch):
+    from dmp.server import wall_store as ws
+
+    monkeypatch.setattr(ws, "_READ_BATCH", 3, raising=False)
+    bl = tmp_path / "block.txt"
+    bl.write_text("author:u0@example.com\nauthor:u1@example.com\n")
+    s = make(max_age_seconds=100000, feed_size=10, blocklist_path=str(bl))
+    _bulk_local(s, 200)
+    # Several authors share the same (ts, post_id): only ts ties here,
+    # plus two rows with an identical (ts, post_id) from different authors.
+    s._conn.execute(
+        "INSERT INTO posts VALUES (?, 'zz', 'example.com', 'o', 'example.com', "
+        "?, 'tie', 'wtie', ?, 1)",
+        (f"{2:032x}", NOW - 1, NOW),
+    )
+    s._conn.commit()
+    expected = [
+        (r[0], r[1])
+        for r in s._conn.execute(
+            "SELECT post_id, username FROM posts "
+            "WHERE username NOT IN ('u0', 'u1') "
+            "ORDER BY ts DESC, post_id DESC, rowid DESC LIMIT 10"
+        ).fetchall()
+    ]
+    got = [(r.post_id, r.author.split("@")[0]) for r in s.list_feed(NOW)]
+    assert got == expected

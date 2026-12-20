@@ -84,12 +84,23 @@ the wall are not refused: `DMP_WALL_POSTING=list` with an empty
 
 ### How long posts are kept
 
-Posts made on this node are removed only when they pass
-`DMP_WALL_MAX_AGE_SECONDS`. No number of posts from peers can push them
-out. Posts copied from peers are kept up to `DMP_WALL_FEED_SIZE` per
-peer zone, and up to 25 times `DMP_WALL_FEED_SIZE` in all, newest first.
-A copied post older than the maximum age is never stored. The feed
-shows the newest `DMP_WALL_FEED_SIZE` posts of both kinds.
+Posts made on this node leave by age (`DMP_WALL_MAX_AGE_SECONDS`) or
+by the author's delete. No number of posts from peers can push them
+out. A block hides them but does not delete them.
+
+Posts copied from peers can leave in four ways, each on its own:
+
+- **Age.** A copied post older than the maximum age is removed, and is
+  never stored in the first place.
+- **Caps.** Copied posts are kept up to `DMP_WALL_FEED_SIZE` per peer
+  zone, and up to 25 times `DMP_WALL_FEED_SIZE` in all, newest first.
+  A newer copied post can push an older one out at any time, whatever
+  the absence rule (below) would keep.
+- **The block list.** A copied post the list covers is deleted.
+- **The absence rule.** A copied post the origin stops serving may be
+  dropped; see "Deleting a post" below.
+
+The feed shows the newest `DMP_WALL_FEED_SIZE` posts of both kinds.
 
 ## Upgrading
 
@@ -148,18 +159,25 @@ node that a peer copied the id of. For posts copied from peers, use the
 `post:<username>@<zone>:<id>` form, which blocks only that author's
 post.
 
-The node reads the file at start, on each wall worker tick, and whenever
-it serves the feed, the page or a DNS answer and the file's modification
-time or size has changed (checked at most once a second). A change takes
-effect within seconds, with no restart. If the file exists but cannot be
-read, the node keeps the list it had. If the file is removed, the list
-is cleared and everything is unblocked.
+The node reads the file at start, on each wall worker tick, before it
+stores posts copied from a peer, and whenever it serves the feed, the
+page or a DNS answer and the file's modification time or size has
+changed (checked at most once a second). A change applies to answers
+the node generates within seconds, with no restart. Answers already
+handed out can be cached for longer: the HTTP feed for up to 30
+seconds, and DNS answers for their TTL (300 seconds) by any resolver
+that holds them.
+
+Only a removed file clears the list, unblocking everything. If the
+file cannot be read for any other reason (permissions, a bad byte, a
+directory in its place), the node keeps the list it had and tries
+again at the next check.
 
 A `zone:` entry covers posts whose author is in that zone, and posts
 copied from that zone. This node stops reading the zone's wall.
 
 When the node next reads the list, blocked posts leave the feed, the
-page and the DNS answers. Blocked posts made on this node stay stored
+page and the DNS answers it generates. Blocked posts made on this node stay stored
 and come back when the entry is removed. Blocked posts copied from peers
 are deleted, and posts from peers that the list covers are never
 stored; if you remove the entry, they are copied in again on a later
@@ -189,17 +207,29 @@ routes.
 
 ## Deleting a post
 
-An author deletes their own post with a DNS UPDATE. Peers drop it only
-under these conditions:
+An author deletes their own post with a DNS UPDATE. It leaves this
+node at once. An UPDATE that both deletes and adds the same post id is
+refused, and so is one that adds a post under an id already used by a
+different stored post of that author.
+
+Peers learn of a delete only through the absence rule: a peer drops a
+copied post that the origin no longer serves, only when both hold:
 
 - The origin still serves other posts.
 - The deleted post is dated after the oldest post the origin still
   serves.
 
-Older posts stay on peers until they age out. So do posts that roll off
-the origin's index, and posts dated in the same second as the oldest
-post the origin still serves. An empty or unreadable index applies no rule, so the
-last post left on a peer stays too.
+The absence rule itself never drops older posts, posts that roll off
+the origin's index, or posts dated in the same second as the oldest
+post the origin still serves. An empty or unreadable index applies no
+rule, so the last post left on a peer is not dropped by it either. Such
+posts can still leave a peer by its caps, its block list or age (see
+"How long posts are kept").
+
+If an author deletes a post and later posts again under the same id,
+a peer replaces its copy with the new post the next time it reads the
+origin.
 
 To remove a post from your own node, add it to the block list. It
-leaves the feed within seconds.
+leaves the answers this node generates within seconds; cached copies
+can last up to 30 seconds over HTTP and 300 seconds over DNS.

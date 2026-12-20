@@ -78,6 +78,8 @@ class WallPost:
             raise ValueError("zone must be 1..255 utf-8 bytes")
         if len(text) > _MAX_TEXT_BYTES:
             raise ValueError("text too long")
+        if len(self.text) > MAX_CHARS_HARD:
+            raise ValueError(f"text over {MAX_CHARS_HARD} characters")
         return (
             MAGIC
             + self.post_id
@@ -114,6 +116,8 @@ class WallPost:
         if tlen > _MAX_TEXT_BYTES:
             raise ValueError("text length over the ceiling")
         text = take(tlen).decode("utf-8")
+        if len(text) > MAX_CHARS_HARD:
+            raise ValueError("text over the character ceiling")
         if pos != len(b):
             raise ValueError("trailing bytes")
         return cls(

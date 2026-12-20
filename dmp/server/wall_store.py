@@ -7,13 +7,14 @@ absence rule for remote deletions.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import os
 import sqlite3
 import threading
 import time
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Set, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Sequence, Set, Tuple
 
 from dmp.core.wall import WallPost, wall_rrset_name
 
@@ -29,6 +30,11 @@ MAX_PEER_ORIGINS = 25
 WALL_ANSWER_BYTE_BUDGET = 48000
 # Reads check the block list file for a change at most this often.
 _BLOCKLIST_CHECK_SECONDS = 1.0
+# Rows read per query by the paged feed and index reads.
+_READ_BATCH = 200
+# Stamp meaning "the last load failed": never equal to a file's stamp, so
+# the next check loads again.
+_FAILED = (-1, -1)
 
 _SCHEMA_V3 = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -64,7 +70,7 @@ def _owner_of(username: str, zone: str) -> str:
     return _norm(wall_rrset_name(username, zone))
 
 
-def _within_budget(rows: Sequence["WallRow"], byte_budget: int) -> List[str]:
+def _within_budget(rows: Iterable["WallRow"], byte_budget: int) -> List[str]:
     """Wires of ``rows`` in order, stopping before ``byte_budget`` is passed."""
     out: List[str] = []
     total = 0
@@ -142,13 +148,17 @@ class WallStore:
     # ------------------------------------------------------------------
 
     def _blocklist_file_stamp(self) -> Optional[Tuple[int, int]]:
+        """(mtime_ns, size) of the block list, None when the file is
+        confirmed absent, ``_FAILED`` when it cannot be looked at."""
         path = self._blocklist_path
         if not path:
             return None
         try:
             st = os.stat(path)
-        except OSError:
+        except FileNotFoundError:
             return None
+        except OSError:
+            return _FAILED
         return (st.st_mtime_ns, st.st_size)
 
     def _load_blocklist(self) -> None:
@@ -157,66 +167,82 @@ class WallStore:
         Entries: ``author:<user>@<zone>``, ``zone:<zone>``,
         ``post:<user>@<zone>:<post_id>`` (that one row), or a bare
         ``<post_id>`` (every row with that id, whoever wrote it).
+
+        Only a confirmed missing file clears the list. Any other error
+        keeps the previous list and leaves the load marked failed, so the
+        next check tries again.
         """
         with self._blocklist_lock:
             self._blocklist_checked = time.monotonic()
-            stamp = self._blocklist_file_stamp()
-            ids: Set[str] = set()
-            authors: Set[str] = set()
-            zones: Set[str] = set()
-            posts: Set[Tuple[str, str, str]] = set()
             path = self._blocklist_path
-            if path and os.path.exists(path):
-                try:
-                    with open(path, "r", encoding="utf-8") as fh:
-                        lines = fh.read().splitlines()
-                except (OSError, UnicodeDecodeError) as exc:
+            if not path:
+                return
+            try:
+                with open(path, "r", encoding="utf-8") as fh:
+                    st = os.fstat(fh.fileno())
+                    lines = fh.read().splitlines()
+            except FileNotFoundError:
+                lines = []
+                stamp: Optional[Tuple[int, int]] = None
+            except (OSError, UnicodeDecodeError) as exc:
+                if self._blocklist_stamp != _FAILED:
                     logger.warning(
                         "wall block list %r unreadable (%s); keeping previous list",
                         path,
                         exc,
                     )
-                    self._blocklist_stamp = stamp
-                    return
-                for line in lines:
-                    entry = line.split("#", 1)[0].strip()
-                    if not entry:
-                        continue
-                    if entry.startswith("author:"):
-                        authors.add(entry[len("author:") :].strip().lower())
-                    elif entry.startswith("zone:"):
-                        zone = _norm(entry[len("zone:") :])
-                        if zone:
-                            zones.add(zone)
-                    elif entry.startswith("post:"):
-                        author, _, pid = entry[len("post:") :].rpartition(":")
-                        user, at, zone = author.strip().rpartition("@")
-                        pid = pid.strip().lower()
-                        if at and user and _norm(zone) and pid:
-                            posts.add((user.strip().lower(), _norm(zone), pid))
-                        else:
-                            logger.warning(
-                                "wall block list entry %r is not "
-                                "post:<user>@<zone>:<post_id>; ignored",
-                                entry,
-                            )
+                self._blocklist_stamp = _FAILED
+                return
+            else:
+                stamp = (st.st_mtime_ns, st.st_size)
+            ids: Set[str] = set()
+            authors: Set[str] = set()
+            zones: Set[str] = set()
+            posts: Set[Tuple[str, str, str]] = set()
+            for line in lines:
+                entry = line.split("#", 1)[0].strip()
+                if not entry:
+                    continue
+                if entry.startswith("author:"):
+                    authors.add(entry[len("author:") :].strip().lower())
+                elif entry.startswith("zone:"):
+                    zone = _norm(entry[len("zone:") :])
+                    if zone:
+                        zones.add(zone)
+                elif entry.startswith("post:"):
+                    author, _, pid = entry[len("post:") :].rpartition(":")
+                    user, at, zone = author.strip().rpartition("@")
+                    pid = pid.strip().lower()
+                    if at and user and _norm(zone) and pid:
+                        posts.add((user.strip().lower(), _norm(zone), pid))
                     else:
-                        ids.add(entry.lower())
+                        logger.warning(
+                            "wall block list entry %r is not "
+                            "post:<user>@<zone>:<post_id>; ignored",
+                            entry,
+                        )
+                else:
+                    ids.add(entry.lower())
             self._blocked_ids = ids
             self._blocked_authors = authors
             self._blocked_zones = zones
             self._blocked_posts = posts
             self._blocklist_stamp = stamp
 
-    def _refresh_blocklist(self) -> None:
-        """Reload the block list if its file changed; checks the file at
-        most once per ``_BLOCKLIST_CHECK_SECONDS``."""
+    def _refresh_blocklist(self, force: bool = False) -> None:
+        """Reload the block list if its file changed, or if the last load
+        failed; checks the file at most once per
+        ``_BLOCKLIST_CHECK_SECONDS`` unless ``force``."""
         if not self._blocklist_path:
             return
-        if time.monotonic() - self._blocklist_checked < _BLOCKLIST_CHECK_SECONDS:
+        if (
+            not force
+            and time.monotonic() - self._blocklist_checked < _BLOCKLIST_CHECK_SECONDS
+        ):
             return
         self._blocklist_checked = time.monotonic()
-        if self._blocklist_file_stamp() != self._blocklist_stamp:
+        stamp = self._blocklist_file_stamp()
+        if stamp == _FAILED or stamp != self._blocklist_stamp:
             self._load_blocklist()
 
     def _blocked(self, post_id: str, author: str, zone: str, origin: str) -> bool:
@@ -294,7 +320,9 @@ class WallStore:
 
         Posts already stored cost nothing. When the new posts would take
         ``username@zone`` past ``daily_limit`` in the last day, nothing is
-        written (deletes included) and the result is False.
+        written (deletes included) and the result is False. The same is
+        true when two different wires claim one post id, in the batch or
+        against a stored row; the same wire again is an idempotent retry.
         """
         for post, _wire in posts:
             if post.username != username or post.zone != zone:
@@ -305,18 +333,27 @@ class WallStore:
                 # connection to the same file cannot pass the same check.
                 self._conn.execute("BEGIN IMMEDIATE")
                 fresh: List[Tuple[WallPost, str]] = []
-                seen: Set[str] = set()
+                seen: Dict[str, str] = {}
                 for post, wire in posts:
-                    if post.post_id_hex in seen:
+                    pid = post.post_id_hex
+                    if pid in seen:
+                        if seen[pid] != wire:
+                            # Two different posts claim one id.
+                            self._conn.rollback()
+                            return False
                         continue
-                    seen.add(post.post_id_hex)
-                    exists = self._conn.execute(
-                        "SELECT 1 FROM posts WHERE username = ? AND zone = ? "
+                    seen[pid] = wire
+                    stored = self._conn.execute(
+                        "SELECT wire FROM posts WHERE username = ? AND zone = ? "
                         "AND post_id = ?",
-                        (username, zone, post.post_id_hex),
+                        (username, zone, pid),
                     ).fetchone()
-                    if exists is None:
+                    if stored is None:
                         fresh.append((post, wire))
+                    elif stored[0] != wire:
+                        # The id is taken by a different stored post.
+                        self._conn.rollback()
+                        return False
                 used = self._conn.execute(
                     "SELECT COUNT(*) FROM post_log "
                     "WHERE username = ? AND zone = ? AND ts >= ?",
@@ -369,10 +406,22 @@ class WallStore:
         stands for it. Only ``posts`` are inserted. ``apply_absence=False``
         skips the rule (the read was incomplete). The remote caps (see
         ``sweep``) are applied in the same transaction.
+
+        The block list is checked again here, under the store lock: posts
+        it covers are not stored, and stored remote rows it covers are
+        removed before the caps are applied. A post whose id is already
+        stored from this origin with a different wire replaces that row;
+        rows from other origins and local rows are never replaced.
         """
         added = 0
         with self._lock:
             try:
+                self._refresh_blocklist(force=True)
+                posts = [
+                    (p, w)
+                    for p, w in posts
+                    if not self._blocked(p.post_id_hex, p.author, p.zone, origin_zone)
+                ]
                 for post, wire in posts:
                     cur = self._conn.execute(
                         """INSERT OR IGNORE INTO posts
@@ -391,6 +440,26 @@ class WallStore:
                             int(now),
                         ),
                     )
+                    if cur.rowcount > 0:
+                        added += cur.rowcount
+                        continue
+                    cur = self._conn.execute(
+                        """UPDATE posts SET ts = ?, text = ?, wire = ?,
+                               received_at = ?
+                           WHERE username = ? AND zone = ? AND post_id = ?
+                             AND local = 0 AND origin = ? AND wire != ?""",
+                        (
+                            int(post.ts),
+                            post.text,
+                            wire,
+                            int(now),
+                            post.username,
+                            post.zone,
+                            post.post_id_hex,
+                            origin_zone,
+                            wire,
+                        ),
+                    )
                     added += cur.rowcount
                 if posts and apply_absence:
                     keep = {(p.username, p.zone, p.post_id_hex) for p, _ in posts}
@@ -404,12 +473,37 @@ class WallStore:
                     ).fetchall()
                     gone = [(r[0],) for r in rows if (r[1], r[2], r[3]) not in keep]
                     self._conn.executemany("DELETE FROM posts WHERE rowid = ?", gone)
+                self._delete_blocked_remote()
                 self._cap_remote()
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
         return added
+
+    def _delete_blocked_remote(self) -> int:
+        """Delete remote rows the block list covers. Caller holds the lock
+        and commits."""
+        rows = self._conn.execute(
+            "SELECT rowid, post_id, username, zone, origin FROM posts "
+            "WHERE local = 0"
+        ).fetchall()
+        blocked = [
+            (r[0],) for r in rows if self._blocked(r[1], f"{r[2]}@{r[3]}", r[3], r[4])
+        ]
+        self._conn.executemany("DELETE FROM posts WHERE rowid = ?", blocked)
+        return len(blocked)
+
+    def remote_wires(self, origin_zone: str) -> Dict[Tuple[str, str, str], str]:
+        """Stored remote rows from ``origin_zone``:
+        ``(username, zone, post_id) -> wire``."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT username, zone, post_id, wire FROM posts "
+                "WHERE local = 0 AND origin = ?",
+                (origin_zone,),
+            ).fetchall()
+        return {(r[0], r[1], r[2]): r[3] for r in rows}
 
     def _cap_remote(self) -> int:
         """Cap remote rows at feed_size per origin, then feed_size *
@@ -452,17 +546,7 @@ class WallStore:
                     "DELETE FROM posts WHERE ts < ?", (int(now) - self._max_age,)
                 )
                 removed = cur.rowcount
-                rows = self._conn.execute(
-                    "SELECT rowid, post_id, username, zone, origin FROM posts "
-                    "WHERE local = 0"
-                ).fetchall()
-                blocked = [
-                    (r[0],)
-                    for r in rows
-                    if self._blocked(r[1], f"{r[2]}@{r[3]}", r[3], r[4])
-                ]
-                self._conn.executemany("DELETE FROM posts WHERE rowid = ?", blocked)
-                removed += len(blocked)
+                removed += self._delete_blocked_remote()
                 removed += self._cap_remote()
                 self._conn.execute(
                     "DELETE FROM post_log WHERE ts < ?",
@@ -487,29 +571,48 @@ class WallStore:
             ).fetchone()
         return int(row[0])
 
-    def _rows(self, where: str, args: tuple) -> List[WallRow]:
+    def _iter_rows(self, where: str, args: tuple) -> Iterator[WallRow]:
+        """Unblocked rows matching ``where``, newest first (ts, then
+        post_id, then rowid, all descending), read ``_READ_BATCH`` at a
+        time with keyset paging. The lock is held per batch only."""
         self._refresh_blocklist()
-        with self._lock:
-            cur = self._conn.execute(
-                "SELECT post_id, username, zone, origin, ts, text, wire, local "
-                f"FROM posts WHERE {where} ORDER BY ts DESC, post_id DESC",
-                args,
-            )
-            fetched = cur.fetchall()
-        out: List[WallRow] = []
-        for pid, user, zone, origin, ts, text, wire, local in fetched:
-            author = f"{user}@{zone}"
-            if self._blocked(pid, author, zone, origin):
-                continue
-            out.append(WallRow(pid, author, origin, int(ts), text, wire, bool(local)))
-        return out
+        after: Optional[Tuple[int, str, int]] = None
+        while True:
+            batch = _READ_BATCH
+            if after is None:
+                page_where, page_args = where, args
+            else:
+                page_where = (
+                    f"({where}) AND (ts < ? OR (ts = ? AND post_id < ?) "
+                    "OR (ts = ? AND post_id = ? AND rowid < ?))"
+                )
+                ts, pid, rowid = after
+                page_args = args + (ts, ts, pid, ts, pid, rowid)
+            with self._lock:
+                fetched = self._conn.execute(
+                    "SELECT post_id, username, zone, origin, ts, text, wire, "
+                    f"local, rowid FROM posts WHERE {page_where} "
+                    "ORDER BY ts DESC, post_id DESC, rowid DESC LIMIT ?",
+                    page_args + (batch,),
+                ).fetchall()
+            for pid, user, zone, origin, ts, text, wire, local, _rid in fetched:
+                author = f"{user}@{zone}"
+                if self._blocked(pid, author, zone, origin):
+                    continue
+                yield WallRow(pid, author, origin, int(ts), text, wire, bool(local))
+            if len(fetched) < batch:
+                return
+            last = fetched[-1]
+            after = (int(last[4]), last[0], int(last[8]))
+
+    def _rows(self, where: str, args: tuple, limit: int) -> List[WallRow]:
+        return list(itertools.islice(self._iter_rows(where, args), limit))
 
     def list_feed(self, now: int) -> List[WallRow]:
-        rows = self._rows("ts >= ?", (int(now) - self._max_age,))
-        return rows[: self._feed_size]
+        return self._rows("ts >= ?", (int(now) - self._max_age,), self._feed_size)
 
     def local_wires_for(self, username: str, zone: str, now: int) -> List[str]:
-        rows = self._rows(
+        rows = self._iter_rows(
             "local = 1 AND username = ? AND zone = ? AND ts >= ?",
             (username, zone, int(now) - self._max_age),
         )
@@ -531,8 +634,9 @@ class WallStore:
         rows = self._rows(
             "local = 1 AND zone = ? AND ts >= ?",
             (zone, int(now) - self._max_age),
+            self._feed_size,
         )
-        return _within_budget(rows[: self._feed_size], byte_budget)
+        return _within_budget(rows, byte_budget)
 
     def close(self) -> None:
         with self._lock:

@@ -9,6 +9,7 @@ cannot stop the worker.
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
 from typing import Dict, List, Optional
@@ -176,35 +177,33 @@ def test_author_delete_propagates(store, reader):
     assert sorted(r.text for r in store.list_feed(NOW + 10)) == ["A", "C"]
 
 
-def test_identity_lookup_cached(store, reader):
+def test_identity_looked_up_again_only_for_new_posts(store, reader):
     _publish_identity(reader, ALICE)
     reader.records[wall_index_name(PEER)] = [_post(ALICE), _post(ALICE)]
-    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    w = _worker(store, reader, [PEER])
     w.tick_once(NOW)
     id_name = identity_domain("alice", PEER)
     assert reader.calls.count(id_name) == 1
     assert len(store.list_feed(NOW)) == 2
-    # Still cached on the next tick; looked up again once it expires.
+    # Nothing new: no lookup. A new post: looked up again, even at once.
     w.tick_once(NOW + 100)
     assert reader.calls.count(id_name) == 1
-    w.tick_once(NOW + 3601)
+    reader.records[wall_index_name(PEER)].append(_post(ALICE))
+    w.tick_once(NOW + 101)
     assert reader.calls.count(id_name) == 2
+    assert len(store.list_feed(NOW + 101)) == 3
 
 
-def test_failed_identity_lookup_retried_after_one_interval(store, reader):
+def test_failed_identity_lookup_retried_on_next_fetch(store, reader):
     reader.records[wall_index_name(PEER)] = [_post(ALICE, text="early")]
     w = _worker(store, reader, [PEER], interval_seconds=300)
     id_name = identity_domain("alice", PEER)
     w.tick_once(NOW)
     assert store.list_feed(NOW) == []
     _publish_identity(reader, ALICE)
-    # Negative-cached for one interval: not asked again yet.
     w.tick_once(NOW + 10)
-    assert reader.calls.count(id_name) == 1
-    assert store.list_feed(NOW + 10) == []
-    w.tick_once(NOW + 300)
     assert reader.calls.count(id_name) == 2
-    assert [r.text for r in store.list_feed(NOW + 300)] == ["early"]
+    assert [r.text for r in store.list_feed(NOW + 10)] == ["early"]
 
 
 def test_failed_identity_lookup_keeps_stored_posts(store, reader):
@@ -213,7 +212,7 @@ def test_failed_identity_lookup_keeps_stored_posts(store, reader):
     a = _post(ALICE, ts=NOW - 300, text="alice")
     b = _post(BOB, username="bob", ts=NOW - 100, text="bob")
     reader.records[wall_index_name(PEER)] = [a, b]
-    w = _worker(store, reader, [PEER], identity_cache_seconds=0)
+    w = _worker(store, reader, [PEER])
     w.tick_once(NOW)
     assert sorted(r.text for r in store.list_feed(NOW)) == ["alice", "bob"]
     reader.fail.add(identity_domain("bob", PEER))
@@ -269,7 +268,7 @@ def test_older_post_absent_from_index_stays(store, reader):
 
 def test_key_rotation_relooks_cached_identity(store, reader):
     _publish_identity(reader, ALICE)
-    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    w = _worker(store, reader, [PEER])
     reader.records[wall_index_name(PEER)] = [_post(ALICE, text="old key")]
     w.tick_once(NOW)
     # alice rotates to a new key; the cached key no longer matches.
@@ -354,7 +353,7 @@ def test_node_stop_stops_wall_worker(node):
 def test_uncached_author_with_several_posts_looked_up_once_per_tick(store, reader):
     _publish_identity(reader, ALICE)
     reader.records[wall_index_name(PEER)] = [_post(ALICE), _post(ALICE)]
-    _worker(store, reader, [PEER], identity_cache_seconds=0).tick_once(NOW)
+    _worker(store, reader, [PEER]).tick_once(NOW)
     assert reader.calls.count(identity_domain("alice", PEER)) == 1
     assert len(store.list_feed(NOW)) == 2
 
@@ -448,7 +447,7 @@ def test_remote_empty_username_dropped(store, reader):
 
 def test_rotated_key_rejects_old_key_posts_after_cache_window(store, reader):
     _publish_identity(reader, ALICE)
-    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    w = _worker(store, reader, [PEER])
     reader.records[wall_index_name(PEER)] = [_post(ALICE, text="before")]
     w.tick_once(NOW)
     _publish_identity(reader, ALICE2)
@@ -462,7 +461,7 @@ def test_rotated_key_rejects_old_key_posts_after_cache_window(store, reader):
 @pytest.mark.parametrize("old_first", [True, False])
 def test_rotation_check_is_independent_of_record_order(store, reader, old_first):
     _publish_identity(reader, ALICE)
-    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    w = _worker(store, reader, [PEER])
     before = _post(ALICE, ts=NOW - 600, text="before")
     reader.records[wall_index_name(PEER)] = [before]
     w.tick_once(NOW)
@@ -482,7 +481,7 @@ def test_rotation_check_is_independent_of_record_order(store, reader, old_first)
 
 def test_failed_lookup_after_rotation_accepts_nothing_keeps_stored(store, reader):
     _publish_identity(reader, ALICE)
-    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    w = _worker(store, reader, [PEER])
     before = _post(ALICE, text="before")
     reader.records[wall_index_name(PEER)] = [before]
     w.tick_once(NOW)
@@ -490,3 +489,116 @@ def test_failed_lookup_after_rotation_accepts_nothing_keeps_stored(store, reader
     reader.records[wall_index_name(PEER)] = [before, _post(ALICE, text="later")]
     w.tick_once(NOW + 400)
     assert [r.text for r in store.list_feed(NOW + 400)] == ["before"]
+
+
+def test_cached_key_never_admits_a_new_post(store, reader):
+    _publish_identity(reader, ALICE)
+    w = _worker(store, reader, [PEER])
+    before = _post(ALICE, ts=NOW - 600, text="before")
+    reader.records[wall_index_name(PEER)] = [before]
+    w.tick_once(NOW)
+    _publish_identity(reader, ALICE2)
+    # Early fetch, inside any cache window, with only old-key candidates.
+    reader.records[wall_index_name(PEER)] = [before, _post(ALICE, text="revoked")]
+    w.tick_once(NOW + 10)
+    assert [r.text for r in store.list_feed(NOW + 10)] == ["before"]
+    assert reader.calls.count(identity_domain("alice", PEER)) == 2
+
+
+def test_author_with_only_stored_posts_is_not_looked_up(store, reader):
+    _publish_identity(reader, ALICE)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE), _post(ALICE)]
+    w = _worker(store, reader, [PEER])
+    w.tick_once(NOW)
+    w.tick_once(NOW + 10)
+    w.tick_once(NOW + 4000)
+    assert reader.calls.count(identity_domain("alice", PEER)) == 1
+    assert len(store.list_feed(NOW + 4000)) == 2
+
+
+def _many_authors(reader, names):
+    posts = []
+    for name in names:
+        _publish_identity(reader, ALICE, username=name)
+        posts.append(_post(ALICE, username=name, text=name))
+    return posts
+
+
+def test_fifty_authors_all_federate_within_three_ticks(store, reader):
+    names = [f"user{i:02d}" for i in range(50)]
+    reader.records[wall_index_name(PEER)] = _many_authors(reader, names)
+    w = _worker(store, reader, [PEER])
+    for k in range(3):
+        w.tick_once(NOW + 300 * k)
+    assert sorted(r.text for r in store.list_feed(NOW + 600)) == names
+
+
+def test_failing_authors_cannot_starve_the_lookup_budget(store, reader):
+    bad = [f"a{i:02d}" for i in range(MAX_IDENTITY_LOOKUPS_PER_ZONE)]
+    good = [f"b{i:02d}" for i in range(30)]
+    posts = []
+    for name in bad:
+        reader.fail.add(identity_domain(name, PEER))
+        posts.append(_post(ALICE, username=name, text=name))
+    posts += _many_authors(reader, good)
+    reader.records[wall_index_name(PEER)] = posts
+    w = _worker(store, reader, [PEER])
+    for k in range(3):
+        w.tick_once(NOW + 300 * k)
+    assert sorted(r.text for r in store.list_feed(NOW + 600)) == good
+
+
+@pytest.mark.parametrize("alice_first", [True, False])
+def test_tied_identity_records_with_different_keys_admit_nothing(
+    store, reader, alice_first
+):
+    recs = [make_record(c, "alice", ts=NOW - 3600).sign(c) for c in (ALICE, ALICE2)]
+    reader.records[identity_domain("alice", PEER)] = recs if alice_first else recs[::-1]
+    reader.records[wall_index_name(PEER)] = [
+        _post(ALICE, text="one"),
+        _post(ALICE2, text="two"),
+    ]
+    _worker(store, reader, [PEER]).tick_once(NOW)
+    assert store.list_feed(NOW) == []
+
+
+def test_ambiguous_identity_keeps_stored_posts(store, reader):
+    _publish_identity(reader, ALICE)
+    a = _post(ALICE, text="a")
+    reader.records[wall_index_name(PEER)] = [a]
+    w = _worker(store, reader, [PEER])
+    w.tick_once(NOW)
+    reader.records[identity_domain("alice", PEER)] = [
+        make_record(c, "alice", ts=NOW).sign(c) for c in (ALICE, ALICE2)
+    ]
+    reader.records[wall_index_name(PEER)] = [a, _post(ALICE, text="b")]
+    w.tick_once(NOW + 300)
+    assert [r.text for r in store.list_feed(NOW + 300)] == ["a"]
+
+
+def test_block_added_during_lookups_is_applied_at_ingest(reader, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = WallStore(
+        str(tmp_path / "w.db"),
+        max_age_seconds=2592000,
+        feed_size=50,
+        blocklist_path=str(bl),
+    )
+    try:
+        _publish_identity(reader, ALICE)
+        reader.records[wall_index_name(PEER)] = [_post(ALICE)]
+        real = reader.query_txt_record
+
+        def blocking_lookup(name):
+            if name == identity_domain("alice", PEER):
+                bl.write_text(f"zone:{PEER}\n")
+                st = bl.stat()
+                os.utime(bl, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+            return real(name)
+
+        reader.query_txt_record = blocking_lookup
+        _worker(s, reader, [PEER]).tick_once(NOW)
+        assert _stored(s) == 0
+    finally:
+        s.close()
