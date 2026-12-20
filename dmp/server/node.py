@@ -817,10 +817,10 @@ class DMPNodeConfig:
     # so logs stay readable in docker-compose deployments where node
     # names are container DNS names.
     sync_peers: List[str] = field(default_factory=list)
-    # Public wall: posting policy, its own sqlite file (beside the record
-    # DB by default) and an optional operator block list.
+    # Public wall: posting policy, its own sqlite file (None = derive from
+    # db_path at use time via _default_wall_db_path) and an optional operator block list.
     wall_policy: WallPolicy = field(default_factory=WallPolicy)
-    wall_db_path: str = "/var/lib/dmp/dmp_wall.db"
+    wall_db_path: Optional[str] = None
     wall_blocklist_path: Optional[str] = None
 
     @classmethod
@@ -933,8 +933,7 @@ class DMPNodeConfig:
             cluster_base_domain=cluster_base_domain,
             sync_self_endpoint=sync_self_endpoint,
             wall_policy=WallPolicy.from_env(os.environ),
-            wall_db_path=os.environ.get("DMP_WALL_DB_PATH", "").strip()
-            or _default_wall_db_path(os.environ.get("DMP_DB_PATH", cls.db_path)),
+            wall_db_path=os.environ.get("DMP_WALL_DB_PATH", "").strip() or None,
             wall_blocklist_path=os.environ.get("DMP_WALL_BLOCKLIST_PATH") or None,
         )
 

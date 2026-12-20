@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, Optional
+
+log = logging.getLogger(__name__)
 
 _POSTING_MODES = ("everyone", "list", "nobody")
 
@@ -50,6 +53,10 @@ class WallPolicy:
             for p in (environ.get("DMP_WALL_POSTERS") or "").split(",")
             if p.strip()
         )
+        if posting == "list" and not posters:
+            log.warning(
+                "DMP_WALL_POSTING=list but DMP_WALL_POSTERS is empty: nobody can post"
+            )
         return cls(
             posting=posting,
             posters=posters,

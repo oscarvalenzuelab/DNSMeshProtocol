@@ -21,6 +21,7 @@ Exit codes: 0 success, 1 user/config error, 2 network/backend error.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import getpass
 import ipaddress
 import json
@@ -5054,7 +5055,7 @@ def cmd_node(args: argparse.Namespace) -> int:
         overrides["dns_port"] = args.dns_port
     if args.http_port:
         overrides["http_port"] = args.http_port
-    config = DMPNodeConfig(**{**asdict(DMPNodeConfig.from_env()), **overrides})
+    config = dataclasses.replace(DMPNodeConfig.from_env(), **overrides)
     node = DMPNode(config)
     node.start()
     node.wait()

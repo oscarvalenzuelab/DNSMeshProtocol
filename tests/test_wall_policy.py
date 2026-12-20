@@ -76,7 +76,7 @@ def test_node_config_reads_wall_env(monkeypatch):
     monkeypatch.delenv("DMP_WALL_BLOCKLIST_PATH", raising=False)
     cfg = DMPNodeConfig.from_env()
     assert cfg.wall_policy.feed_size == 10
-    assert cfg.wall_db_path == "/tmp/x/dmp_wall.db"
+    assert cfg.wall_db_path is None
     assert cfg.wall_blocklist_path is None
 
 
@@ -86,3 +86,47 @@ def test_node_config_wall_paths_override(monkeypatch):
     cfg = DMPNodeConfig.from_env()
     assert cfg.wall_db_path == "/w/wall.db"
     assert cfg.wall_blocklist_path == "/w/block.txt"
+
+
+def test_cli_node_keeps_wall_policy_a_policy(monkeypatch):
+    import argparse
+
+    import dmp.server.node as node_mod
+    from dmp.cli import cmd_node
+
+    seen = {}
+
+    class FakeNode:
+        def __init__(self, config):
+            seen["config"] = config
+
+        def start(self):
+            pass
+
+        def wait(self):
+            pass
+
+    monkeypatch.setattr(node_mod, "DMPNode", FakeNode)
+    args = argparse.Namespace(db_path="/x/dmp.db", dns_port=0, http_port=0)
+    assert cmd_node(args) == 0
+    assert isinstance(seen["config"].wall_policy, WallPolicy)
+    assert seen["config"].db_path == "/x/dmp.db"
+
+
+def test_wall_db_path_unset_until_use(monkeypatch):
+    monkeypatch.delenv("DMP_WALL_DB_PATH", raising=False)
+    assert DMPNodeConfig.from_env().wall_db_path is None
+
+
+def test_default_wall_db_path_follows_db_path():
+    from dmp.server.node import _default_wall_db_path
+
+    assert _default_wall_db_path("/x/dmp.db") == "/x/dmp_wall.db"
+
+
+def test_list_policy_with_no_posters_warns(caplog):
+    import logging
+
+    with caplog.at_level(logging.WARNING):
+        WallPolicy.from_env({"DMP_WALL_POSTING": "list"})
+    assert "nobody can post" in caplog.text
