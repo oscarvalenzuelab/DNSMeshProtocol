@@ -362,10 +362,29 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             continue
         valid_seed_zones.append(zone)
         for source, wire in _fetch_zone_wires(reader, zone):
-            record = HeartbeatRecord.parse_and_verify(wire, now=now_i)
+            # The 300s ts window is a liveness/replay guard: a captured
+            # old wire must not make a node look live. A seen wire is a
+            # peer's heartbeat republished by the seed; it keeps the
+            # peer's original ts, so it is routinely older than the
+            # window. For the federation edge only signature and exp
+            # matter. The node list keeps the window for every source.
+            live = HeartbeatRecord.parse_and_verify(wire, now=now_i)
+            record = live
+            if record is None and source == "seen":
+                record = HeartbeatRecord.parse_and_verify(
+                    wire, now=now_i, ts_skew_seconds=10**9
+                )
             if record is None:
                 continue
             spk_hex = bytes(record.operator_spk).hex()
+            if source == "seen":
+                from_spk = seed_self_spk.get(zone)
+                if from_spk and from_spk != spk_hex:
+                    edges[(from_spk, spk_hex)] = max(
+                        edges.get((from_spk, spk_hex), 0), int(record.ts)
+                    )
+            if live is None:
+                continue
             key = (spk_hex, record.endpoint)
             existing = pool.get(key)
             if existing is None:
@@ -402,18 +421,11 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
                         wire=existing.wire,
                         last_seen_via=sources,
                     )
-            # Source-aware bookkeeping.
             if source == "heartbeat":
                 # _fetch_zone_wires yields heartbeat before seen, so
                 # this fires first and lets us tag downstream `seen`
                 # wires with the right "from" operator.
                 seed_self_spk[zone] = spk_hex
-            elif source == "seen":
-                from_spk = seed_self_spk.get(zone)
-                if from_spk and from_spk != spk_hex:
-                    edges[(from_spk, spk_hex)] = max(
-                        edges.get((from_spk, spk_hex), 0), int(record.ts)
-                    )
 
     # Enrich each node with geo + host info.
     enriched: List[AggregatedNode] = []
