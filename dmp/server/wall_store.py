@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS posts (
 CREATE INDEX IF NOT EXISTS posts_ts ON posts(ts);
 CREATE INDEX IF NOT EXISTS posts_origin ON posts(origin, ts);
 CREATE INDEX IF NOT EXISTS posts_owner ON posts(owner, zone);
+CREATE INDEX IF NOT EXISTS posts_page ON posts(ts, post_id);
+CREATE INDEX IF NOT EXISTS posts_author_page ON posts(username, zone, ts, post_id);
 CREATE TABLE IF NOT EXISTS post_log (
     username TEXT NOT NULL,
     zone TEXT NOT NULL,
@@ -138,6 +140,16 @@ class WallStore:
             self._conn.execute("DROP TABLE IF EXISTS post_log")
             self._conn.executescript(_SCHEMA_V3)
             self._conn.execute("PRAGMA user_version = 3")
+        # Paged reads walk these backwards: (ts, post_id) and then the
+        # rowid each index carries; the second serves one author's rows.
+        # Added after v3 rows existed; additive, so no version change.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS posts_page ON posts(ts, post_id)"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS posts_author_page "
+            "ON posts(username, zone, ts, post_id)"
+        )
 
     @property
     def max_age_seconds(self) -> int:
@@ -467,12 +479,16 @@ class WallStore:
                         keep |= set(present)
                     oldest = min(int(p.ts) for p, _ in posts)
                     rows = self._conn.execute(
-                        "SELECT rowid, username, zone, post_id FROM posts "
+                        "SELECT username, zone, post_id FROM posts "
                         "WHERE local = 0 AND origin = ? AND ts > ?",
                         (origin_zone, oldest),
                     ).fetchall()
-                    gone = [(r[0],) for r in rows if (r[1], r[2], r[3]) not in keep]
-                    self._conn.executemany("DELETE FROM posts WHERE rowid = ?", gone)
+                    gone = [(*r, origin_zone) for r in rows if tuple(r) not in keep]
+                    self._conn.executemany(
+                        "DELETE FROM posts WHERE local = 0 AND username = ? "
+                        "AND zone = ? AND post_id = ? AND origin = ?",
+                        gone,
+                    )
                 self._delete_blocked_remote()
                 self._cap_remote()
                 self._conn.commit()
@@ -485,13 +501,19 @@ class WallStore:
         """Delete remote rows the block list covers. Caller holds the lock
         and commits."""
         rows = self._conn.execute(
-            "SELECT rowid, post_id, username, zone, origin FROM posts "
-            "WHERE local = 0"
+            "SELECT post_id, username, zone, origin FROM posts WHERE local = 0"
         ).fetchall()
+        # Deleted by the row's own key and local = 0, never by rowid alone.
         blocked = [
-            (r[0],) for r in rows if self._blocked(r[1], f"{r[2]}@{r[3]}", r[3], r[4])
+            (r[1], r[2], r[0])
+            for r in rows
+            if self._blocked(r[0], f"{r[1]}@{r[2]}", r[2], r[3])
         ]
-        self._conn.executemany("DELETE FROM posts WHERE rowid = ?", blocked)
+        self._conn.executemany(
+            "DELETE FROM posts WHERE local = 0 AND username = ? AND zone = ? "
+            "AND post_id = ?",
+            blocked,
+        )
         return len(blocked)
 
     def remote_wires(self, origin_zone: str) -> Dict[Tuple[str, str, str], str]:
@@ -582,12 +604,10 @@ class WallStore:
             if after is None:
                 page_where, page_args = where, args
             else:
-                page_where = (
-                    f"({where}) AND (ts < ? OR (ts = ? AND post_id < ?) "
-                    "OR (ts = ? AND post_id = ? AND rowid < ?))"
-                )
-                ts, pid, rowid = after
-                page_args = args + (ts, ts, pid, ts, pid, rowid)
+                # A row-value comparison the planner can seek posts_page
+                # with, so each page starts where the last one stopped.
+                page_where = f"({where}) AND (ts, post_id, rowid) < (?, ?, ?)"
+                page_args = args + after
             with self._lock:
                 fetched = self._conn.execute(
                     "SELECT post_id, username, zone, origin, ts, text, wire, "

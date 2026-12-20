@@ -227,8 +227,11 @@ posts can still leave a peer by its caps, its block list or age (see
 "How long posts are kept").
 
 If an author deletes a post and later posts again under the same id,
-a peer replaces its copy with the new post the next time it reads the
-origin.
+a peer replaces its copy with the new post on a later fetch that
+includes it and verifies the author's current key. A fetch that does
+not reach the author's identity lookup (the per-zone lookup limit), or
+whose lookup fails or is ambiguous, leaves the old copy in place until
+a later one succeeds.
 
 To remove a post from your own node, add it to the block list. It
 leaves the answers this node generates within seconds; cached copies

@@ -321,9 +321,11 @@ What this does not give you:
   but cannot submit them to the author's node. Peers accept such a
   forged post only if it is served from the author's own zone, so it
   reaches other nodes only if whoever serves that zone publishes it.
-  A peer reads the author's current identity record before it accepts
-  any new post from them, so once the author rotates that key, posts
-  signed with the old one are not accepted. If the newest identity
+  A peer looks up the author's identity record before it accepts any
+  new post from them, so after the author rotates that key, posts
+  signed with the old one are rejected once the identity lookup returns
+  the new key; resolver caches can delay that by up to the record's
+  TTL. If the newest identity
   records tie on timestamp with different keys, the peer accepts no new
   post from that author until the tie is resolved.
 - **Spam is limited, not prevented.** Each node sets a daily limit per

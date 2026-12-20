@@ -903,3 +903,92 @@ def test_paged_reads_skip_blocked_and_keep_ties(make, tmp_path, monkeypatch):
     ]
     got = [(r.post_id, r.author.split("@")[0]) for r in s.list_feed(NOW)]
     assert got == expected
+
+
+class _SqlSpy:
+    """Records every statement and its arguments."""
+
+    def __init__(self, conn):
+        self._conn = conn
+        self.seen = []
+
+    def execute(self, sql, *args):
+        self.seen.append((sql, args[0] if args else ()))
+        return self._conn.execute(sql, *args)
+
+    def executemany(self, sql, rows):
+        self.seen.append((sql, None))
+        return self._conn.executemany(sql, rows)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_paged_reads_seek_the_page_index(make, tmp_path, monkeypatch):
+    from dmp.server import wall_store as ws
+
+    monkeypatch.setattr(ws, "_READ_BATCH", 3)
+    s = make(max_age_seconds=100000, feed_size=10)
+    _bulk_local(s, 50)
+    real = s._conn
+    spy = _SqlSpy(real)
+    s._conn = spy
+    try:
+        s.list_feed(NOW)
+        s.index_wires("example.com", NOW)
+        s.local_wires_for("u3", "example.com", NOW)
+    finally:
+        s._conn = real
+    pages = [(q, a) for q, a in spy.seen if "ORDER BY ts DESC" in q]
+    # First and later pages of all three reads.
+    assert len(pages) >= 6
+    for sql, args in pages:
+        plan = " | ".join(r[3] for r in real.execute("EXPLAIN QUERY PLAN " + sql, args))
+        assert "posts_page" in plan or "posts_author_page" in plan, plan
+        assert "TEMP B-TREE" not in plan, plan
+        assert "SCAN posts" not in plan, plan
+
+
+def test_blocked_cleanup_deletes_by_key_not_rowid(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(blocklist_path=str(bl))
+    a, wa = _mk(1, NOW - 5, username="bob", zone="peer.test")
+    s.ingest_remote("peer.test", [(a, wa)], NOW)
+    bl.write_text("author:bob@peer.test\n")
+    real = s._conn
+    spy = _SqlSpy(real)
+    s._conn = spy
+    try:
+        s.sweep(NOW)
+    finally:
+        s._conn = real
+    assert _stored(s) == 0
+    deletes = [q for q, _ in spy.seen if q.lstrip().upper().startswith("DELETE")]
+    assert any("rowid = ?" in q or "post_id = ?" in q for q in deletes)
+    for q in deletes:
+        if "rowid = ?" in q:
+            assert "local = 0" in q and "post_id = ?" in q, q
+
+
+def test_existing_v3_database_gets_page_indexes(tmp_path):
+    path = str(tmp_path / "wall.db")
+    s = WallStore(path, max_age_seconds=1000, feed_size=50)
+    p, w = _mk(1, NOW - 5)
+    s.add_local(p, w, NOW)
+    s._conn.execute("DROP INDEX posts_page")
+    s._conn.execute("DROP INDEX posts_author_page")
+    s._conn.commit()
+    s.close()
+    s = WallStore(path, max_age_seconds=1000, feed_size=50)
+    try:
+        names = {
+            r[0]
+            for r in s._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        assert {"posts_page", "posts_author_page"} <= names
+        assert [r.wire for r in s.list_feed(NOW)] == [w]
+    finally:
+        s.close()
