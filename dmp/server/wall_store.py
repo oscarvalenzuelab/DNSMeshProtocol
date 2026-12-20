@@ -248,8 +248,24 @@ class WallStore:
             return cur.rowcount > 0
 
     def ingest_remote(
-        self, origin_zone: str, posts: List[Tuple[WallPost, str]], now: int
+        self,
+        origin_zone: str,
+        posts: List[Tuple[WallPost, str]],
+        now: int,
+        *,
+        present: Optional[Set[Tuple[str, str, str]]] = None,
+        apply_absence: bool = True,
     ) -> int:
+        """Store ``posts`` from ``origin_zone`` and apply the absence rule.
+
+        Absence rule: a remote row from this origin, dated at or after the
+        oldest post in ``posts``, that is not among what the origin served
+        is treated as deleted by its author. ``present`` is the set of
+        ``(username, zone, post_id_hex)`` the origin served, including
+        posts that could not be checked this time; when None, ``posts``
+        stands for it. Only ``posts`` are inserted. ``apply_absence=False``
+        skips the rule (the read was incomplete).
+        """
         added = 0
         with self._lock:
             for post, wire in posts:
@@ -271,8 +287,10 @@ class WallStore:
                     ),
                 )
                 added += cur.rowcount
-            if posts:
+            if posts and apply_absence:
                 keep = {(p.username, p.zone, p.post_id_hex) for p, _ in posts}
+                if present is not None:
+                    keep |= set(present)
                 oldest = min(int(p.ts) for p, _ in posts)
                 rows = self._conn.execute(
                     "SELECT rowid, username, zone, post_id FROM posts "

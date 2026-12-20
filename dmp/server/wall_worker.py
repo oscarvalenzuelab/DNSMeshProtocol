@@ -6,13 +6,18 @@ Every peer is untrusted. A post from zone Z is stored only when:
   - its author is in Z (``post.zone == Z``), so a peer can speak only for
     its own users;
   - it is not dated more than ``FUTURE_SKEW_SECONDS`` ahead;
+  - its text passes ``text_problem`` at the wire ceiling;
   - its key equals the key in the author's identity record, read from
     ``identity_domain(username, Z)`` and signed by that same key, with a
     matching username.
 
 Each zone is handled on its own: an exception for one zone is logged and
 the tick moves to the next. The store's absence rule makes an author's
-delete on the peer propagate on the next tick.
+delete on the peer propagate on the next tick. Every post the peer served
+that parsed, verified and belongs to the zone counts as present for that
+rule, even when its author could not be checked this tick, so a failed
+identity lookup never deletes stored posts. A read cut at
+``MAX_POSTS_PER_ZONE`` skips the rule for that tick.
 """
 
 from __future__ import annotations
@@ -20,10 +25,10 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from dmp.core.identity import IdentityRecord, identity_domain
-from dmp.core.wall import WallPost, wall_index_name
+from dmp.core.wall import MAX_CHARS_HARD, WallPost, text_problem, wall_index_name
 from dmp.server.wall_store import WallStore
 
 log = logging.getLogger(__name__)
@@ -32,6 +37,10 @@ FUTURE_SKEW_SECONDS = 300
 # Most wall values read from one zone per tick. Bounds the signature checks
 # and identity lookups a single hostile zone can cost us.
 MAX_POSTS_PER_ZONE = 200
+# Most identity queries (cache misses) one zone may cost per tick. A zone
+# naming many authors whose identity names never answer would otherwise
+# hold the single worker thread for a resolver timeout per author.
+MAX_IDENTITY_LOOKUPS_PER_ZONE = 20
 
 
 def _norm_zone(zone: str) -> str:
@@ -55,9 +64,10 @@ class WallWorker:
         self._own_zone = _norm_zone(own_zone)
         self._interval = max(1, int(interval_seconds))
         self._identity_ttl = max(0, int(identity_cache_seconds))
-        # (username, zone) -> (ed25519_spk, expires_at). Only successful
-        # lookups are cached: a failed one is retried on the next tick.
-        self._identity_cache: Dict[Tuple[str, str], Tuple[bytes, int]] = {}
+        # (username, zone) -> (ed25519_spk or None, expires_at). A key is
+        # kept for identity_cache_seconds; a failed lookup (None) for one
+        # interval, so it is retried on a later tick, not within this one.
+        self._identity_cache: Dict[Tuple[str, str], Tuple[Optional[bytes], int]] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
 
@@ -81,9 +91,18 @@ class WallWorker:
 
     def stop(self, timeout: float = 5.0) -> None:
         self._stop_event.set()
-        if self._thread is not None:
-            self._thread.join(timeout=timeout)
-            self._thread = None
+        thread = self._thread
+        if thread is None:
+            return
+        thread.join(timeout=timeout)
+        if thread.is_alive():
+            log.warning(
+                "wall worker did not stop within %.1fs; its thread is still "
+                "running (likely blocked in a DNS query)",
+                timeout,
+            )
+            return
+        self._thread = None
 
     def _run(self) -> None:
         while not self._stop_event.is_set():
@@ -133,8 +152,15 @@ class WallWorker:
         if not values:
             # Absent or unreachable: leave what we hold alone.
             return 0
+        truncated = len(values) > MAX_POSTS_PER_ZONE
+        budget = [MAX_IDENTITY_LOOKUPS_PER_ZONE]
+        checked: Dict[Tuple[str, str], Optional[bytes]] = {}
+        present: Set[Tuple[str, str, str]] = set()
         kept: List[Tuple[WallPost, str]] = []
         for wire in values[:MAX_POSTS_PER_ZONE]:
+            if self._stop_event.is_set():
+                # Shutting down: drop this zone's partial read entirely.
+                return 0
             if not isinstance(wire, str):
                 continue
             post = WallPost.parse_and_verify(wire)
@@ -142,31 +168,62 @@ class WallWorker:
                 continue
             if post.zone != zone:
                 continue
+            present.add((post.username, post.zone, post.post_id_hex))
             if post.ts > now + FUTURE_SKEW_SECONDS:
                 continue
-            spk = self._author_spk(post.username, zone, now)
-            if spk is None or spk != post.ed25519_spk:
+            if text_problem(post.text, MAX_CHARS_HARD) is not None:
+                continue
+            if not self._author_key_matches(post, zone, now, budget, checked):
                 continue
             kept.append((post, wire))
         if not kept:
             return 0
-        return self._store.ingest_remote(zone, kept, now)
+        return self._store.ingest_remote(
+            zone, kept, now, present=present, apply_absence=not truncated
+        )
 
     # ------------------------------------------------------------------
     # identity
     # ------------------------------------------------------------------
 
-    def _author_spk(self, username: str, zone: str, now: int) -> Optional[bytes]:
-        key = (username, zone)
+    def _author_key_matches(
+        self,
+        post: WallPost,
+        zone: str,
+        now: int,
+        budget: List[int],
+        checked: Dict[Tuple[str, str], Optional[bytes]],
+    ) -> bool:
+        """True when ``post``'s key is its author's identity key.
+
+        Uses the cache when it can. A cached key that does not match gets
+        one fresh lookup per tick, so a key rotation is picked up without
+        waiting out the cache. Lookups beyond ``budget`` are not made and
+        the post is skipped this tick.
+        """
+        key = (post.username, zone)
+        spk_in = post.ed25519_spk
         hit = self._identity_cache.get(key)
-        if hit is not None and hit[1] > now:
-            return hit[0]
-        spk = self._lookup_spk(username, zone)
+        live = hit if hit is not None and hit[1] > now else None
+        if live is not None and live[0] is not None and live[0] == spk_in:
+            return True
+        if key in checked:
+            # Already looked up this tick; reuse that answer.
+            return checked[key] is not None and checked[key] == spk_in
+        if live is not None and live[0] is None:
+            return False
+        if budget[0] <= 0:
+            return False
+        budget[0] -= 1
+        spk = self._lookup_spk(post.username, zone)
+        checked[key] = spk
         if spk is not None:
             self._identity_cache[key] = (spk, now + self._identity_ttl)
-        else:
-            self._identity_cache.pop(key, None)
-        return spk
+        elif live is None:
+            # Negative entry only when there is no live key to keep: a
+            # failed re-check must not evict a key that still works.
+            self._identity_cache[key] = (None, now + self._interval)
+        return spk is not None and spk == spk_in
 
     def _lookup_spk(self, username: str, zone: str) -> Optional[bytes]:
         """Key from the newest verifying identity record for ``username``."""

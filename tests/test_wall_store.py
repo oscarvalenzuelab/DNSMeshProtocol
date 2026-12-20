@@ -318,3 +318,39 @@ def test_daily_count_survives_pruning(make):
     s.sweep(NOW)
     assert len(s.list_feed(NOW)) == 2
     assert s.count_local_since("alice", "example.com", NOW - 86400) == 3
+
+
+def test_absence_rule_uses_present_set_when_given(make):
+    s = make()
+    a, wa = _mk(1, NOW - 300, username="alice", zone="peer.test")
+    b, wb = _mk(2, NOW - 100, username="bob", zone="peer.test")
+    s.ingest_remote("peer.test", [(a, wa), (b, wb)], NOW)
+    # bob's post was served but could not be checked this time: only alice's
+    # is (re)inserted, bob's must not be treated as deleted.
+    present = {
+        ("alice", "peer.test", a.post_id_hex),
+        ("bob", "peer.test", b.post_id_hex),
+    }
+    s.ingest_remote("peer.test", [(a, wa)], NOW, present=present)
+    assert {r.post_id for r in s.list_feed(NOW)} == {a.post_id_hex, b.post_id_hex}
+
+
+def test_present_entries_are_not_inserted(make):
+    s = make()
+    a, wa = _mk(1, NOW - 300, username="alice", zone="peer.test")
+    b, _ = _mk(2, NOW - 100, username="bob", zone="peer.test")
+    present = {
+        ("alice", "peer.test", a.post_id_hex),
+        ("bob", "peer.test", b.post_id_hex),
+    }
+    assert s.ingest_remote("peer.test", [(a, wa)], NOW, present=present) == 1
+    assert [r.post_id for r in s.list_feed(NOW)] == [a.post_id_hex]
+
+
+def test_absence_rule_can_be_skipped(make):
+    s = make()
+    a, wa = _mk(1, NOW - 300, username="bob", zone="peer.test")
+    b, wb = _mk(2, NOW - 100, username="bob", zone="peer.test")
+    s.ingest_remote("peer.test", [(a, wa), (b, wb)], NOW)
+    s.ingest_remote("peer.test", [(a, wa)], NOW, apply_absence=False)
+    assert len(s.list_feed(NOW)) == 2

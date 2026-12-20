@@ -8,6 +8,8 @@ cannot stop the worker.
 
 from __future__ import annotations
 
+import logging
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -17,7 +19,11 @@ from dmp.core.crypto import DMPCrypto
 from dmp.core.identity import identity_domain, make_record
 from dmp.core.wall import RECORD_PREFIX, WallPost, wall_index_name
 from dmp.server.wall_store import WallStore
-from dmp.server.wall_worker import WallWorker
+from dmp.server.wall_worker import (
+    MAX_IDENTITY_LOOKUPS_PER_ZONE,
+    MAX_POSTS_PER_ZONE,
+    WallWorker,
+)
 from tests.test_node import node  # noqa: F401  (pytest fixture)
 
 NOW = 1_750_000_000
@@ -25,6 +31,8 @@ OWN = "home.test"
 PEER = "peer.test"
 ALICE = DMPCrypto.from_private_bytes(bytes.fromhex("11" * 32))
 MALLORY = DMPCrypto.from_private_bytes(bytes.fromhex("33" * 32))
+BOB = DMPCrypto.from_private_bytes(bytes.fromhex("22" * 32))
+ALICE2 = DMPCrypto.from_private_bytes(bytes.fromhex("44" * 32))
 
 
 class FakeReader:
@@ -183,14 +191,142 @@ def test_identity_lookup_cached(store, reader):
     assert reader.calls.count(id_name) == 2
 
 
-def test_failed_identity_lookup_is_not_cached(store, reader):
+def test_failed_identity_lookup_retried_after_one_interval(store, reader):
     reader.records[wall_index_name(PEER)] = [_post(ALICE, text="early")]
-    w = _worker(store, reader, [PEER])
+    w = _worker(store, reader, [PEER], interval_seconds=300)
+    id_name = identity_domain("alice", PEER)
     w.tick_once(NOW)
     assert store.list_feed(NOW) == []
     _publish_identity(reader, ALICE)
+    # Negative-cached for one interval: not asked again yet.
     w.tick_once(NOW + 10)
-    assert [r.text for r in store.list_feed(NOW + 10)] == ["early"]
+    assert reader.calls.count(id_name) == 1
+    assert store.list_feed(NOW + 10) == []
+    w.tick_once(NOW + 300)
+    assert reader.calls.count(id_name) == 2
+    assert [r.text for r in store.list_feed(NOW + 300)] == ["early"]
+
+
+def test_failed_identity_lookup_keeps_stored_posts(store, reader):
+    _publish_identity(reader, ALICE)
+    _publish_identity(reader, BOB, username="bob")
+    a = _post(ALICE, ts=NOW - 300, text="alice")
+    b = _post(BOB, username="bob", ts=NOW - 100, text="bob")
+    reader.records[wall_index_name(PEER)] = [a, b]
+    w = _worker(store, reader, [PEER], identity_cache_seconds=0)
+    w.tick_once(NOW)
+    assert sorted(r.text for r in store.list_feed(NOW)) == ["alice", "bob"]
+    reader.fail.add(identity_domain("bob", PEER))
+    w.tick_once(NOW + 10)
+    assert sorted(r.text for r in store.list_feed(NOW + 10)) == ["alice", "bob"]
+
+
+def test_truncated_index_deletes_nothing(store, reader):
+    _publish_identity(reader, ALICE)
+    a = _post(ALICE, ts=NOW - 300, text="A")
+    b = _post(ALICE, ts=NOW - 100, text="B")
+    w = _worker(store, reader, [PEER])
+    reader.records[wall_index_name(PEER)] = [a, b]
+    w.tick_once(NOW)
+    # B is gone from what we read, but the peer served more than we read.
+    reader.records[wall_index_name(PEER)] = [a] + ["junk"] * MAX_POSTS_PER_ZONE
+    w.tick_once(NOW + 10)
+    assert sorted(r.text for r in store.list_feed(NOW + 10)) == ["A", "B"]
+
+
+def test_identity_lookups_capped_per_zone(store, reader):
+    reader.records[wall_index_name(PEER)] = [
+        _post(ALICE, username=f"user{i}") for i in range(50)
+    ]
+    w = _worker(store, reader, [PEER])
+    w.tick_once(NOW)
+    lookups = [c for c in reader.calls if c != wall_index_name(PEER)]
+    assert len(lookups) == MAX_IDENTITY_LOOKUPS_PER_ZONE == 20
+
+
+def test_control_chars_in_remote_text_dropped(store, reader):
+    _publish_identity(reader, ALICE)
+    reader.records[wall_index_name(PEER)] = [
+        _post(ALICE, text="\x1b[31mred"),
+        _post(ALICE, text="plain"),
+    ]
+    _worker(store, reader, [PEER]).tick_once(NOW)
+    assert [r.text for r in store.list_feed(NOW)] == ["plain"]
+
+
+def test_older_post_absent_from_index_stays(store, reader):
+    _publish_identity(reader, ALICE)
+    a = _post(ALICE, ts=NOW - 300, text="A")
+    b = _post(ALICE, ts=NOW - 200, text="B")
+    c = _post(ALICE, ts=NOW - 100, text="C")
+    w = _worker(store, reader, [PEER])
+    reader.records[wall_index_name(PEER)] = [a, b, c]
+    w.tick_once(NOW)
+    reader.records[wall_index_name(PEER)] = [b, c]
+    w.tick_once(NOW + 10)
+    assert sorted(r.text for r in store.list_feed(NOW + 10)) == ["A", "B", "C"]
+
+
+def test_key_rotation_relooks_cached_identity(store, reader):
+    _publish_identity(reader, ALICE)
+    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE, text="old key")]
+    w.tick_once(NOW)
+    # alice rotates to a new key; the cached key no longer matches.
+    _publish_identity(reader, ALICE2)
+    reader.records[wall_index_name(PEER)] = [
+        _post(ALICE, text="old key"),
+        _post(ALICE2, text="new key"),
+        _post(ALICE2, text="new key 2"),
+    ]
+    w.tick_once(NOW + 10)
+    id_name = identity_domain("alice", PEER)
+    assert reader.calls.count(id_name) == 2
+    texts = sorted(r.text for r in store.list_feed(NOW + 10))
+    assert "new key" in texts and "new key 2" in texts
+
+
+def test_stop_during_long_zone_returns_promptly(store):
+    class SlowReader(FakeReader):
+        def query_txt_record(self, name):
+            if name != wall_index_name(PEER):
+                time.sleep(0.2)
+            return super().query_txt_record(name)
+
+    slow = SlowReader()
+    slow.records[wall_index_name(PEER)] = [
+        _post(ALICE, username=f"user{i}") for i in range(20)
+    ]
+    w = _worker(store, slow, [PEER], interval_seconds=3600)
+    w.start()
+    deadline = time.monotonic() + 5
+    while len(slow.calls) < 2 and time.monotonic() < deadline:
+        time.sleep(0.01)
+    t0 = time.monotonic()
+    w.stop(timeout=5.0)
+    assert time.monotonic() - t0 < 1.0
+    assert w._thread is None
+    assert len(slow.calls) < 10
+
+
+def test_stop_timeout_keeps_thread_and_warns(store, caplog):
+    release = threading.Event()
+
+    class BlockingReader(FakeReader):
+        def query_txt_record(self, name):
+            release.wait(5)
+            return super().query_txt_record(name)
+
+    w = _worker(store, BlockingReader(), [PEER], interval_seconds=3600)
+    w.start()
+    time.sleep(0.05)
+    with caplog.at_level(logging.WARNING, logger="dmp.server.wall_worker"):
+        w.stop(timeout=0.05)
+    assert w._thread is not None and w._thread.is_alive()
+    assert any("did not stop" in r.getMessage() for r in caplog.records)
+    release.set()
+    w.stop(timeout=5.0)
+    assert w._thread is None
 
 
 def test_start_stop_runs_ticks(store, reader):
@@ -213,3 +349,11 @@ def test_node_stop_stops_wall_worker(node):
     assert thread is not None and thread.is_alive()
     node.stop()
     assert not thread.is_alive()
+
+
+def test_uncached_author_with_several_posts_looked_up_once_per_tick(store, reader):
+    _publish_identity(reader, ALICE)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE), _post(ALICE)]
+    _worker(store, reader, [PEER], identity_cache_seconds=0).tick_once(NOW)
+    assert reader.calls.count(identity_domain("alice", PEER)) == 1
+    assert len(store.list_feed(NOW)) == 2
