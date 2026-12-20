@@ -53,24 +53,21 @@ log = logging.getLogger(__name__)
 # Defaults — tuneable via env on DMPNode startup.
 DEFAULT_INTERVAL_SECONDS = 300  # 5 minutes
 DEFAULT_TTL_SECONDS = 86_400  # 24 hours
-# How long past one refresh interval a self-heartbeat may sit in a DNS
-# cache. The record's DNS TTL is interval + this, so a resolver never
-# serves a copy older than about two intervals; the store expiry is
-# the same value, and the slack covers a late tick so the record never
-# lapses between refreshes.
-HEARTBEAT_DNS_TTL_SLACK_SECONDS = 60
-# Readers treat a self-heartbeat as live while its ts is within this
-# many refresh intervals of now. A live node publishing on schedule is
-# at most about two intervals old when read (one interval since the
-# last refresh, plus the DNS TTL); three leaves a full interval spare.
-# The same number bounds how long a dead node can still be listed.
+# Readers treat a heartbeat as live while its ts is within this many of
+# the node's refresh intervals of now. A live node publishing on
+# schedule is at most one interval old at its own server, plus the
+# server's 60s answer TTL in a resolver cache; three intervals leave
+# room for a late or failed tick. The same number bounds how long a
+# node that stopped can still be taken as live.
 HEARTBEAT_FRESHNESS_INTERVALS = 3
-HEARTBEAT_FRESHNESS_SECONDS = HEARTBEAT_FRESHNESS_INTERVALS * DEFAULT_INTERVAL_SECONDS
+# A heartbeat dated further than this in the future is refused
+# (clock-skew allowance, the protocol default in parse_and_verify).
+HEARTBEAT_FUTURE_SKEW_SECONDS = 300
 
 
-def heartbeat_dns_ttl(interval_seconds: int) -> int:
-    """DNS TTL for a node's own heartbeat record."""
-    return int(interval_seconds) + HEARTBEAT_DNS_TTL_SLACK_SECONDS
+def heartbeat_freshness_seconds(interval_seconds: int) -> int:
+    """How old a heartbeat may be and still count as live."""
+    return HEARTBEAT_FRESHNESS_INTERVALS * int(interval_seconds)
 
 
 DEFAULT_MAX_PEERS = 25
@@ -611,12 +608,9 @@ class HeartbeatWorker:
                     name,
                 )
         try:
-            # Short DNS TTL: the wire's own exp stays ttl_seconds, but
-            # a cached copy of a liveness record must not outlive the
-            # next refresh by much.
             ok = bool(
                 self._record_writer.publish_txt_record(
-                    name, wire, ttl=heartbeat_dns_ttl(self._cfg.interval_seconds)
+                    name, wire, ttl=self._cfg.ttl_seconds
                 )
             )
         except Exception:
@@ -938,6 +932,11 @@ class HeartbeatWorker:
         # seen RRset over the recursive-resolver UDP buffer. Drop at
         # the source so self never lands in the store.
         own_spk = self._crypto.get_signing_public_key_bytes()
+        # Same liveness rule the directory uses: live for three of OUR
+        # refresh intervals, so a peer on the same cadence read through
+        # a cache is not refused. A wire older than that, or dated more
+        # than the skew allowance in the future, is not ingested.
+        window = heartbeat_freshness_seconds(self._cfg.interval_seconds)
 
         accepted = 0
         for name in names:
@@ -957,11 +956,19 @@ class HeartbeatWorker:
                 # self before the store insert. A wire that fails
                 # verification here will also fail there; ``accept``
                 # returns None and we correctly don't count it.
-                rec = HeartbeatRecord.parse_and_verify(wire, now=now_i)
-                if rec is not None and bytes(rec.operator_spk) == own_spk:
+                rec = HeartbeatRecord.parse_and_verify(
+                    wire, now=now_i, ts_skew_seconds=window
+                )
+                if rec is None:
+                    continue
+                if rec.ts - now_i > HEARTBEAT_FUTURE_SKEW_SECONDS:
+                    continue
+                if bytes(rec.operator_spk) == own_spk:
                     continue
                 try:
-                    if self._store.accept(wire, remote_addr=zone, now=now_i):
+                    if self._store.accept(
+                        wire, remote_addr=zone, now=now_i, ts_skew_seconds=window
+                    ):
                         accepted += 1
                 except Exception:
                     log.exception("SeenStore.accept raised for wire from %s", name)

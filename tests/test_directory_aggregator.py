@@ -198,3 +198,45 @@ def test_slightly_future_self_heartbeat_is_accepted(dns) -> None:
     _mesh(dns, self_age=60, seen_age=60)
     dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=-200)]
     assert _edges(da.aggregate(ZONES, now=NOW)) == ALL_EDGES
+
+
+@pytest.mark.parametrize(
+    "interval,self_age,live",
+    [(100, 250, True), (100, 301, False), (600, 1700, True), (600, 1801, False)],
+)
+def test_live_window_follows_the_configured_interval(
+    dns, interval, self_age, live
+) -> None:
+    _mesh(dns, self_age=60, seen_age=60)
+    dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=self_age)]
+    for z, other in (("b.mesh.test", "c.mesh.test"), ("c.mesh.test", "b.mesh.test")):
+        dns[seen_rrset_name(z)] = [
+            _wire("a.mesh.test", age=self_age),
+            _wire(other, age=60),
+        ]
+    result = da.aggregate(ZONES, now=NOW, heartbeat_interval_seconds=interval)
+    listed = {n.operator_spk_hex for n in result.nodes}
+    assert (_spk("a.mesh.test") in listed) is live
+
+
+def test_cli_passes_heartbeat_interval(monkeypatch, tmp_path) -> None:
+    seen = {}
+
+    def fake_aggregate(seeds, *, now=None, heartbeat_interval_seconds=300):
+        seen["interval"] = heartbeat_interval_seconds
+        return da.AggregateResult(nodes=[])
+
+    monkeypatch.setattr(da, "aggregate", fake_aggregate)
+    monkeypatch.setattr(da, "emit_json", lambda *a, **k: None)
+    monkeypatch.setattr(da, "emit_html", lambda *a, **k: None)
+    da.main(
+        [
+            "--seed",
+            "a.mesh.test",
+            "--out-dir",
+            str(tmp_path),
+            "--heartbeat-interval",
+            "120",
+        ]
+    )
+    assert seen["interval"] == 120

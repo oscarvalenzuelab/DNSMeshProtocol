@@ -56,16 +56,14 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dmp.core.heartbeat import HeartbeatRecord  # noqa: E402
 from dmp.network.resolver_pool import ResolverPool  # noqa: E402
 from dmp.server.heartbeat_worker import (  # noqa: E402
-    HEARTBEAT_FRESHNESS_SECONDS,
+    DEFAULT_INTERVAL_SECONDS,
+    HEARTBEAT_FUTURE_SKEW_SECONDS,
+    heartbeat_freshness_seconds,
     heartbeat_rrset_name,
     seen_rrset_name,
 )
 
 log = logging.getLogger("dmp-directory-aggregator")
-
-# Clock-skew allowance for a wire's ts in the future, same as the
-# protocol default in parse_and_verify.
-_FUTURE_SKEW_SECONDS = 300
 
 
 # Curated public resolvers for the reachability matrix. The set is
@@ -345,10 +343,19 @@ class AggregateResult:
     resolver_checks: List[ResolverCheck] = field(default_factory=list)
 
 
-def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult:
+def aggregate(
+    seeds: List[str],
+    *,
+    now: Optional[int] = None,
+    heartbeat_interval_seconds: int = DEFAULT_INTERVAL_SECONDS,
+) -> AggregateResult:
     """Query seed zones via DNS, verify, union, enrich. Returns the
-    full data set the JSON + HTML renderers consume."""
+    full data set the JSON + HTML renderers consume.
+
+    ``heartbeat_interval_seconds`` is the mesh's heartbeat refresh
+    interval; a heartbeat counts as live for three of them."""
     now_i = int(now) if now is not None else int(time.time())
+    window = heartbeat_freshness_seconds(heartbeat_interval_seconds)
     # Map (operator_spk_hex, endpoint) -> AggregatedNode (keep the
     # newest-ts wire on dedupe).
     pool: Dict[Tuple[str, str], AggregatedNode] = {}
@@ -372,10 +379,10 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             #   - future-dated beyond the clock-skew allowance: refused
             #     for every source, so a wire cannot pin a node's ts or
             #     an edge's last_seen_ts in the future;
-            #   - older than HEARTBEAT_FRESHNESS_SECONDS (three refresh
-            #     intervals): not live. A stale wire must not make a
-            #     node look live, so only live wires enter the node list
-            #     or name a seed as an edge's origin.
+            #   - older than three heartbeat refresh intervals: not
+            #     live. A stale wire must not make a node look live, so
+            #     only live wires enter the node list or name a seed as
+            #     an edge's origin.
             # A seen wire is a peer's heartbeat republished by the seed
             # and keeps the peer's original ts, so it may be older than
             # that and still record the edge; the edge is only
@@ -383,9 +390,9 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             record = HeartbeatRecord.parse_and_verify(
                 wire, now=now_i, ts_skew_seconds=10**9
             )
-            if record is None or record.ts - now_i > _FUTURE_SKEW_SECONDS:
+            if record is None or record.ts - now_i > HEARTBEAT_FUTURE_SKEW_SECONDS:
                 continue
-            live = now_i - record.ts <= HEARTBEAT_FRESHNESS_SECONDS
+            live = now_i - record.ts <= window
             spk_hex = bytes(record.operator_spk).hex()
             if source == "seen":
                 from_spk = seed_self_spk.get(zone)
@@ -846,6 +853,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "(default: ./public, created if missing).",
     )
     p.add_argument(
+        "--heartbeat-interval",
+        type=int,
+        default=DEFAULT_INTERVAL_SECONDS,
+        help="the mesh's heartbeat refresh interval in seconds; a node "
+        "counts as live while its heartbeat is at most three intervals "
+        f"old (default: {DEFAULT_INTERVAL_SECONDS}).",
+    )
+    p.add_argument(
         "--log-level",
         default="INFO",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
@@ -867,7 +882,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
-    result = aggregate(seeds, now=now) if seeds else AggregateResult(nodes=[])
+    result = (
+        aggregate(seeds, now=now, heartbeat_interval_seconds=args.heartbeat_interval)
+        if seeds
+        else AggregateResult(nodes=[])
+    )
     emit_json(result, args.out_dir / "feed.json", now=now)
     emit_html(result, args.out_dir / "index.html", now=now)
     log.info(

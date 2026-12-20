@@ -1860,31 +1860,84 @@ def test_overrunning_tick_starts_the_next_one_immediately(
     assert starts[:3] == [1000.0, 1400.0, 1700.0]
 
 
-class _TTLRecordingWriter(InMemoryDNSStore):
-    def __init__(self) -> None:
-        super().__init__()
-        self.ttls: dict = {}
+def test_own_heartbeat_survives_a_missed_publish(store: SeenStore, monkeypatch) -> None:
+    """The store keeps the self-heartbeat long past one interval, so a
+    failed publish, an overrunning tick or a short restart does not
+    remove it from the zone. Readers judge liveness from the wire's ts."""
+    import dmp.network.memory as memory
 
-    def publish_txt_record(self, name: str, value: str, ttl: int = 300) -> bool:
-        self.ttls[name] = ttl
-        return super().publish_txt_record(name, value, ttl)
-
-
-def test_own_heartbeat_dns_ttl_is_short_but_wire_exp_is_unchanged(
-    store: SeenStore, now: int
-) -> None:
-    from dmp.server.heartbeat_worker import heartbeat_dns_ttl
-
-    writer = _TTLRecordingWriter()
+    t0 = 1_750_000_000
+    clock = {"t": t0}
+    monkeypatch.setattr(memory.time, "time", lambda: clock["t"])
+    writer = InMemoryDNSStore()
     cfg = HeartbeatWorkerConfig(
         self_endpoint="https://self.example",
         version="0.1.0",
         interval_seconds=300,
         dns_zone="self.example",
     )
-    HeartbeatWorker(cfg, _signer(), store, record_writer=writer).tick_once(now=now)
+    HeartbeatWorker(cfg, _signer(), store, record_writer=writer).tick_once(now=t0)
     name = heartbeat_rrset_name("self.example")
-    assert writer.ttls[name] == heartbeat_dns_ttl(300) == 360
+    # No tick for longer than the readers' freshness window.
+    clock["t"] = t0 + 3 * 300 + 1
     [wire] = writer.query_txt_record(name)
-    rec = HeartbeatRecord.parse_and_verify(wire, now=now)
-    assert rec.exp - rec.ts == 86_400
+    rec = HeartbeatRecord.parse_and_verify(wire, ts_skew_seconds=10**9, now=clock["t"])
+    assert rec.ts == t0 and rec.exp - rec.ts == 86_400
+
+
+def _ingest_worker(store, transport, *, interval: int = 300) -> HeartbeatWorker:
+    cfg = HeartbeatWorkerConfig(
+        self_endpoint="https://self.example.com",
+        version="0.1.0",
+        interval_seconds=interval,
+        dns_zone="self.example",
+        seed_zones=("peer.example",),
+    )
+    return HeartbeatWorker(
+        cfg, _signer(), store, record_writer=transport, dns_reader=transport
+    )
+
+
+def _ingested(store, now) -> list:
+    return [r.endpoint for r in store.list_recent(now=now)]
+
+
+@pytest.mark.parametrize(
+    "interval,age,live",
+    [
+        (300, 360, True),  # read through a cache just past one interval
+        (300, 899, True),
+        (300, 901, False),  # dead longer than three intervals
+        (100, 250, True),
+        (100, 301, False),  # window follows the configured interval
+        (600, 1700, True),
+        (600, 1801, False),
+    ],
+)
+def test_peer_ingest_uses_three_configured_intervals(
+    store, transport, now, interval, age, live
+) -> None:
+    _publish_peer_heartbeat(
+        transport,
+        _signer("peer-a", b"A" * 32),
+        "peer.example",
+        endpoint="https://peer.example.com",
+        ts=now - age,
+    )
+    _ingest_worker(store, transport, interval=interval).tick_once(now=now)
+    assert _ingested(store, now) == (["https://peer.example.com"] if live else [])
+
+
+@pytest.mark.parametrize("ahead,accepted", [(200, True), (301, False)])
+def test_peer_ingest_future_skew_stays_300s(
+    store, transport, now, ahead, accepted
+) -> None:
+    _publish_peer_heartbeat(
+        transport,
+        _signer("peer-a", b"A" * 32),
+        "peer.example",
+        endpoint="https://peer.example.com",
+        ts=now + ahead,
+    )
+    _ingest_worker(store, transport).tick_once(now=now)
+    assert _ingested(store, now) == (["https://peer.example.com"] if accepted else [])
