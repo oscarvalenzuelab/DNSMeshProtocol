@@ -14,7 +14,7 @@ import threading
 from dataclasses import dataclass
 from typing import List, Optional, Set, Tuple
 
-from dmp.core.wall import WallPost
+from dmp.core.wall import WallPost, wall_rrset_name
 
 logger = logging.getLogger(__name__)
 
@@ -262,6 +262,18 @@ class WallStore:
             (username, int(now) - self._max_age),
         )
         return [r.wire for r in rows]
+
+    def local_author_for_owner(self, owner: str) -> Optional[str]:
+        """Username of the local author whose wall name is ``owner``, if any."""
+        target = (owner or "").strip().rstrip(".").lower()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT DISTINCT username, zone FROM posts WHERE local = 1"
+            ).fetchall()
+        for username, zone in rows:
+            if wall_rrset_name(username, zone).lower() == target:
+                return username
+        return None
 
     def index_wires(self, now: int, byte_budget: int = 48000) -> List[str]:
         rows = self._rows("local = 1 AND ts >= ?", (int(now) - self._max_age,))
