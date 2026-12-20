@@ -1239,6 +1239,9 @@ class DMPNode:
                 else 0
             ),
             tsig_keystore=self.tsig_keystore,
+            wall_store=self.wall_store,
+            wall_policy=wall_policy,
+            wall_zone=_load_served_zone(),
         )
         self.heartbeat_worker = heartbeat_bundle.worker if heartbeat_bundle else None
         # Wall federation reads the same peer zones the heartbeat worker
