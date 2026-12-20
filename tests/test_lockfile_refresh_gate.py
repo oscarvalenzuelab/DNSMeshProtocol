@@ -63,7 +63,9 @@ def _create_pr_step() -> dict:
 
 def _dispatch_step() -> dict:
     found = [s for s in _steps() if "gh workflow run" in str(s.get("run", ""))]
-    assert len(found) == 1, f"expected one step running `gh workflow run`, found {len(found)}"
+    assert (
+        len(found) == 1
+    ), f"expected one step running `gh workflow run`, found {len(found)}"
     return found[0]
 
 
@@ -88,9 +90,9 @@ def test_the_refresh_dispatches_every_gate_on_its_own_branch():
     for path in _pr_gates():
         assert path.name in run, f"the refresh does not dispatch {path.name}"
     assert "--ref" in run
-    assert branch in run or branch in (step.get("env") or {}).values(), (
-        f"the dispatch does not target the pull request's branch {branch!r}"
-    )
+    assert (
+        branch in run or branch in (step.get("env") or {}).values()
+    ), f"the dispatch does not target the pull request's branch {branch!r}"
 
 
 def test_the_dispatch_runs_only_when_the_pull_request_moved():
