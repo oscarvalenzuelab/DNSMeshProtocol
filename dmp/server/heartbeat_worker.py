@@ -990,7 +990,7 @@ class HeartbeatWorker:
         )
         return hb.sign(self._crypto)
 
-    def _build_seed_zones(self) -> List[str]:
+    def seed_zones(self) -> List[str]:
         """Assemble the per-tick zone list to harvest.
 
         Order = configured seeds first, then cluster peers (already
@@ -1065,6 +1065,9 @@ class HeartbeatWorker:
             log.exception("SeenStore.list_zones_for_harvest raised; continuing")
 
         return out[: self._cfg.max_peers]
+
+    # Old name, kept for callers and tests that still use it.
+    _build_seed_zones = seed_zones
 
     def _refresh_public_seeds_if_due(self, now: int) -> None:
         """Re-fetch ``DMP_HEARTBEAT_PUBLIC_SEED_URLS`` if the cache is stale.

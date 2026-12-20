@@ -106,6 +106,8 @@ from dmp.server.logging_config import configure_logging
 from dmp.server.metrics import REGISTRY
 from dmp.server.rate_limit import RateLimit
 from dmp.server.wall_policy import WallPolicy
+from dmp.server.wall_store import WallStore
+from dmp.server.wall_worker import WallWorker
 from dmp.storage.sqlite_store import SqliteMailboxStore
 
 log = logging.getLogger(__name__)
@@ -948,6 +950,8 @@ class DMPNode:
         self.http: Optional[DMPHttpApi] = None
         self.cleanup: Optional[CleanupWorker] = None
         self.anti_entropy: Optional[AntiEntropyWorker] = None
+        self.wall_store: Optional[WallStore] = None
+        self.wall_worker: Optional[WallWorker] = None
         # M9.2.2 / M9.2.3 — TSIG keystore for the DNS UPDATE path.
         # Materialized in start() iff dns_update_enabled is set.
         self.tsig_keystore = None
@@ -1093,6 +1097,15 @@ class DMPNode:
             ]
         )
         _apex_zone = _load_served_zone() if _any_apex else None
+        # Public wall. Retention comes from the same policy the DNS server
+        # enforces, so the store and the server never disagree on it.
+        wall_policy = self.config.wall_policy
+        self.wall_store = WallStore(
+            self.config.wall_db_path or _default_wall_db_path(self.config.db_path),
+            max_age_seconds=wall_policy.max_age_seconds,
+            feed_size=wall_policy.feed_size,
+            blocklist_path=self.config.wall_blocklist_path,
+        )
         self.dns = DMPDnsServer(
             self.store,
             host=self.config.dns_host,
@@ -1108,6 +1121,8 @@ class DMPNode:
             apex_aaaa=self.config.dns_apex_aaaa,
             apex_ns=self.config.dns_apex_ns,
             apex_soa_rname=self.config.dns_apex_soa_rname,
+            wall_store=self.wall_store,
+            wall_policy=wall_policy,
             **update_kwargs,
         )
         # Derive the cluster base domain for the gossip endpoint — same
@@ -1226,6 +1241,19 @@ class DMPNode:
             tsig_keystore=self.tsig_keystore,
         )
         self.heartbeat_worker = heartbeat_bundle.worker if heartbeat_bundle else None
+        # Wall federation reads the same peer zones the heartbeat worker
+        # harvests. Without heartbeat there are no peers to read, but the
+        # worker still runs so the local wall keeps its retention sweep.
+        if self.heartbeat_worker is not None:
+            wall_zones = self.heartbeat_worker.seed_zones
+        else:
+            wall_zones = list
+        self.wall_worker = WallWorker(
+            self.wall_store,
+            heartbeat_dns_reader,
+            wall_zones,
+            own_zone=_load_served_zone(),
+        )
         self.cleanup = CleanupWorker(
             self.store.cleanup_expired,
             interval_seconds=self.config.cleanup_interval,
@@ -1242,6 +1270,7 @@ class DMPNode:
         self.cleanup.start()
         if self.heartbeat_worker is not None:
             self.heartbeat_worker.start()
+        self.wall_worker.start()
         if self.anti_entropy is not None:
             self.anti_entropy.start()
         log.info(
@@ -1693,10 +1722,14 @@ class DMPNode:
             self.anti_entropy.stop()
         if self.cleanup:
             self.cleanup.stop()
+        if self.wall_worker:
+            self.wall_worker.stop()
         if self.http:
             self.http.stop()
         if self.dns:
             self.dns.stop()
+        if self.wall_store:
+            self.wall_store.close()
         if self.store:
             self.store.close()
         self._stopped.set()
