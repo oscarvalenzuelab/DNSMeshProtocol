@@ -16,7 +16,9 @@ Optional third-party deps (requests, boto3) are imported lazily inside the
 backends that need them so the core library stays usable without them.
 """
 
+import random
 import re
+import time
 from typing import Optional, List
 
 import dns.update
@@ -209,7 +211,8 @@ class CloudflarePublisher(DNSRecordWriter):
     writes over a record holding anything else. Delete with a value
     removes only the records holding that value. Other TXT values at the
     name (site verification, SPF, other users' DMP records) and records
-    of other types are never touched.
+    of other types are never touched. Delete without a value returns
+    False, as on Route53, rather than remove records that are not ours.
     """
 
     # Cloudflare rejects a create that duplicates an existing record.
@@ -325,14 +328,20 @@ class CloudflarePublisher(DNSRecordWriter):
 
     def delete_txt_record(self, name: str, value: Optional[str] = None) -> bool:
         try:
-            records = self._list_records(name, "TXT")
-            if value is not None:
-                records = [
-                    r for r in records if _cf_txt_matches(r.get("content", ""), value)
-                ]
-            else:
-                # Delete by name alone keeps its old meaning: one record.
-                records = records[:1]
+            if value is None:
+                # A delete by name alone cannot be honoured without
+                # touching records that are not ours: the TXT set at a
+                # name can hold site verification, SPF or other users'
+                # values. Refuse, as Route53 does, so the caller (a
+                # whole-RRset delete in a dynamic update answers
+                # SERVFAIL) knows nothing was removed and can delete by
+                # value instead.
+                return False
+            records = [
+                r
+                for r in self._list_records(name, "TXT")
+                if _cf_txt_matches(r.get("content", ""), value)
+            ]
             ok = True
             for record in records:
                 url = f"{self.base_url}/{record['id']}"
@@ -367,6 +376,16 @@ class Route53Publisher(DNSRecordWriter):
     """
 
     _MAX_ATTEMPTS = 5
+    _BACKOFF_SECONDS = 0.1
+    # Route53 answers InvalidChangeBatch both for "the RRset changed
+    # since you read it" and for batches that can never succeed
+    # (duplicate value, malformed value, size limits). Only these
+    # messages mean the former and are worth a fresh read and retry.
+    _CONFLICT_MESSAGES = (
+        "do not match the current values",
+        "but it already exists",
+        "but it was not found",
+    )
 
     def __init__(self, hosted_zone_id: str, aws_access_key: str, aws_secret_key: str):
         import boto3
@@ -377,6 +396,7 @@ class Route53Publisher(DNSRecordWriter):
             aws_access_key_id=aws_access_key,
             aws_secret_access_key=aws_secret_key,
         )
+        self._sleep = time.sleep
 
     @staticmethod
     def _wire(value: str) -> str:
@@ -415,7 +435,8 @@ class Route53Publisher(DNSRecordWriter):
         """Replace ``current`` with ``values`` atomically.
 
         Returns False if Route53 rejected the batch because the RRset no
-        longer matches ``current``; raises on any other error.
+        longer matches ``current``; raises on any other error, including
+        an InvalidChangeBatch that a retry cannot fix.
         """
         changes = []
         if current is not None:
@@ -450,8 +471,11 @@ class Route53Publisher(DNSRecordWriter):
                 ChangeBatch={"Changes": changes},
             )
         except Exception as e:
-            code = (getattr(e, "response", None) or {}).get("Error", {}).get("Code")
-            if code == "InvalidChangeBatch":
+            error = (getattr(e, "response", None) or {}).get("Error", {})
+            message = str(error.get("Message", ""))
+            if error.get("Code") == "InvalidChangeBatch" and any(
+                m in message for m in self._CONFLICT_MESSAGES
+            ):
                 return False
             raise
         if response["ResponseMetadata"]["HTTPStatusCode"] != 200:
@@ -464,7 +488,11 @@ class Route53Publisher(DNSRecordWriter):
         ``edit`` maps the current list of values to the new list, or to
         None when no change is needed.
         """
-        for _ in range(self._MAX_ATTEMPTS):
+        for attempt in range(self._MAX_ATTEMPTS):
+            if attempt:
+                # Jittered backoff so two writers racing on one name
+                # do not collide again on the next round.
+                self._sleep(self._BACKOFF_SECONDS * attempt * (0.5 + random.random()))
             current = self._read_txt(name)
             values = [r["Value"] for r in (current or {}).get("ResourceRecords", [])]
             new_values = edit(values)

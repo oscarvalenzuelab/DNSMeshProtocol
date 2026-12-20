@@ -253,6 +253,16 @@ class TestCloudflareKeepsCoResidentRecords:
         assert cf.at(NAME, "TXT") == sorted([VERIFY, SPF])
         assert cf.at(NAME, "A") == ["192.0.2.10"]
 
+    def test_delete_without_value_is_refused_and_touches_nothing(self):
+        pub, cf = _cf()
+        cf.seed("TXT", NAME, VERIFY)
+        assert pub.publish_txt_record(NAME, DMP_A)
+
+        assert pub.delete_txt_record(NAME) is False
+
+        assert cf.at(NAME, "TXT") == sorted([VERIFY, DMP_A])
+        assert not [c for c in cf.calls if c[0] == "DELETE"]
+
     def test_delete_of_absent_value_touches_nothing(self):
         pub, cf = _cf()
         cf.seed("TXT", NAME, VERIFY)
@@ -296,6 +306,12 @@ class FakeRoute53:
         # Called with the parsed ChangeBatch before it is applied, to
         # model another writer landing between our read and our write.
         self.before_apply = None
+        # When set, every change call is rejected with this message.
+        self.reject_with: Optional[str] = None
+        self.attach(client)
+
+    def attach(self, client) -> None:
+        """Serve another client from the same zone (a second publisher)."""
         client.meta.events.register(
             "provide-client-params.route53.*", self._stash_params
         )
@@ -362,12 +378,18 @@ class FakeRoute53:
         if self.before_apply:
             hook, self.before_apply = self.before_apply, None
             hook()
+        if self.reject_with:
+            return self._invalid(self.reject_with)
         staged = copy.deepcopy(self.sets)
         for change in params["ChangeBatch"]["Changes"]:
             rrs = change["ResourceRecordSet"]
             key = (_fqdn(rrs["Name"]), rrs["Type"])
             body = {"TTL": rrs["TTL"], "ResourceRecords": rrs["ResourceRecords"]}
             action = change["Action"]
+            values = [r["Value"] for r in rrs["ResourceRecords"]]
+            if action in ("CREATE", "UPSERT") and len(set(values)) != len(values):
+                dup = next(v for v in values if values.count(v) > 1)
+                return self._invalid(f"Duplicate Resource Record: '{dup}'")
             if action == "CREATE":
                 if key in staged:
                     return self._invalid(f"Tried to create {key} but it already exists")
@@ -405,13 +427,19 @@ def _q(value: str) -> str:
     return " ".join(f'"{c}"' for c in _split_txt_value(value))
 
 
-def _r53():
+def _r53(fake: Optional[FakeRoute53] = None):
     pub = Route53Publisher(
         hosted_zone_id="Z0000000000000",
         aws_access_key="AKIAFAKEFAKEFAKEFAKE",
         aws_secret_key="fake-secret-not-used",
     )
-    fake = FakeRoute53(pub.client)
+    if fake is None:
+        fake = FakeRoute53(pub.client)
+    else:
+        fake.attach(pub.client)
+    # Record backoff instead of sleeping.
+    pub.sleeps = []
+    pub._sleep = pub.sleeps.append
     return pub, fake
 
 
@@ -428,8 +456,10 @@ class TestRoute53KeepsCoResidentRecords:
 
     def test_two_publishers_on_one_name_both_survive(self):
         pub_a, r53 = _r53()
+        pub_b, _ = _r53(r53)
+        assert pub_a.client is not pub_b.client
         assert pub_a.publish_txt_record(NAME, DMP_A)
-        assert pub_a.publish_txt_record(NAME, DMP_B)
+        assert pub_b.publish_txt_record(NAME, DMP_B)
 
         assert r53.txt(NAME) == sorted([_q(DMP_A), _q(DMP_B)])
 
@@ -498,7 +528,56 @@ class TestRoute53KeepsCoResidentRecords:
         assert pub.publish_txt_record(NAME, DMP_A) is False
         assert _q(DMP_A) not in r53.txt(NAME)
         assert f'"{VERIFY}"' in r53.txt(NAME)
-        assert r53.change_calls <= 10
+        assert r53.change_calls == Route53Publisher._MAX_ATTEMPTS
+        # Backoff between attempts, none before the first.
+        assert len(pub.sleeps) == Route53Publisher._MAX_ATTEMPTS - 1
+        assert all(d > 0 for d in pub.sleeps)
+
+    @pytest.mark.parametrize(
+        "message",
+        [
+            "Duplicate Resource Record: '\"v=dmp1;t=chunk;alice-payload\"'",
+            "Invalid Resource Record: FATAL problem: InvalidCharacterString "
+            "(Value should be enclosed in quotation marks)",
+            "RRSet of type TXT with DNS name chunk-0001-abc.shared.example.com. "
+            "exceeds the maximum value length",
+        ],
+    )
+    def test_batch_errors_that_cannot_succeed_are_not_retried(self, message):
+        pub, r53 = _r53()
+        r53.seed(NAME, "TXT", [f'"{VERIFY}"'])
+        r53.reject_with = message
+
+        assert pub.publish_txt_record(NAME, DMP_A) is False
+        assert r53.change_calls == 1
+        assert pub.sleeps == []
+        assert r53.txt(NAME) == [f'"{VERIFY}"']
+
+    def test_fake_rejects_a_duplicate_value_like_route53(self):
+        # The guard the not-retried test relies on: a duplicate in one
+        # RRset is an InvalidChangeBatch, not a silent collapse.
+        pub, r53 = _r53()
+        with pytest.raises(pub.client.exceptions.InvalidChangeBatch):
+            pub.client.change_resource_record_sets(
+                HostedZoneId="Z0000000000000",
+                ChangeBatch={
+                    "Changes": [
+                        {
+                            "Action": "CREATE",
+                            "ResourceRecordSet": {
+                                "Name": NAME,
+                                "Type": "TXT",
+                                "TTL": 300,
+                                "ResourceRecords": [
+                                    {"Value": _q(DMP_A)},
+                                    {"Value": _q(DMP_A)},
+                                ],
+                            },
+                        }
+                    ]
+                },
+            )
+        assert r53.sets == {}
 
     def test_delete_by_value_removes_only_that_value(self):
         pub, r53 = _r53()
