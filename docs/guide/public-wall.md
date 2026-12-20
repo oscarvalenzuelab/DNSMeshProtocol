@@ -136,9 +136,11 @@ A `zone:` entry covers posts whose author is in that zone, and posts
 copied from that zone. This node stops reading the zone's wall.
 
 When the node next reads the list, blocked posts leave the feed, the
-page and the DNS answers, and are deleted from this node. Removing the
-entry later does not bring them back. Posts copied from peers that the
-list covers are never stored.
+page and the DNS answers. Blocked posts made on this node stay stored
+and come back when the entry is removed. Blocked posts copied from peers
+are deleted, and posts from peers that the list covers are never
+stored; if you remove the entry, they are copied in again on a later
+tick.
 
 Block lists are per node, and a block does not delete a post from
 anyone else's node. There is one way a block reaches other nodes:

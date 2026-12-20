@@ -481,3 +481,21 @@ def test_local_wires_for_is_byte_bounded(make):
     wires = s.local_wires_for("alice", "example.com", NOW)
     assert wires
     assert sum(len(w) for w in wires) <= 48000
+
+
+def test_blocked_local_post_is_hidden_not_deleted(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(blocklist_path=str(bl))
+    p, w = _mk(1, NOW - 5)
+    s.add_local(p, w, NOW)
+    bl.write_text(p.post_id_hex + "\n")
+    s.sweep(NOW)
+    assert s.list_feed(NOW) == []
+    assert s.local_wires_for("alice", "example.com", NOW) == []
+    assert s.index_wires("example.com", NOW) == []
+    bl.write_text("")
+    s.sweep(NOW)
+    assert [r.post_id for r in s.list_feed(NOW)] == [p.post_id_hex]
+    assert s.local_wires_for("alice", "example.com", NOW) == [w]
+    assert s.index_wires("example.com", NOW) == [w]

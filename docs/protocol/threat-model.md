@@ -287,11 +287,11 @@ What this does not give you:
 - **Reading a wall over DNS tells your resolver which walls you read.**
   The resolver sees every query name. Use the HTTP feed over TLS, or
   a resolver you trust, if that matters.
-- **A node operator can remove a post from their node but cannot
+- **A node operator can hide a post on their node but cannot
   delete it elsewhere.** Block lists are per node, and cover a post, an
   author, or a whole zone (`zone:<zone>`, which also stops the node
-  reading that zone). Blocked posts are deleted from the node at the
-  next tick and are never copied in again. A blocked post stays on
+  reading that zone). Blocked posts are hidden; blocked posts copied
+  from peers are also deleted and not copied in again while blocked. A blocked post stays on
   every other node that holds it, except that blocking a post made on
   this node drops it from this node's index, so peers that copy this
   node drop it under the absence rule below.

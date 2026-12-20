@@ -348,9 +348,11 @@ class WallStore:
     def sweep(self, now: int) -> int:
         """Reload the block list and apply retention.
 
-        Every row older than max_age goes. Blocked rows go, so they never
-        hold a place. Local rows are removed by age only, never by count,
-        so no peer can push this node's own posts out. Remote rows are
+        Every row older than max_age goes. Blocked remote rows go, so they
+        never hold a place; federation brings them back if unblocked.
+        Blocked local rows stay stored and are only hidden, so a block can
+        be undone. Local rows are removed by age only, never by count, so
+        no peer can push this node's own posts out. Remote rows are
         capped at feed_size per origin, then feed_size * MAX_PEER_ORIGINS
         overall, newest kept.
         """
@@ -362,7 +364,8 @@ class WallStore:
                 )
                 removed = cur.rowcount
                 rows = self._conn.execute(
-                    "SELECT rowid, post_id, username, zone, origin FROM posts"
+                    "SELECT rowid, post_id, username, zone, origin FROM posts "
+                    "WHERE local = 0"
                 ).fetchall()
                 blocked = [
                     (r[0],)
