@@ -1,7 +1,10 @@
+import sqlite3
+import threading
+
 import pytest
 
 from dmp.core.crypto import DMPCrypto
-from dmp.core.wall import WallPost
+from dmp.core.wall import WallPost, wall_rrset_name
 from dmp.server.wall_store import WallStore
 
 CRYPTO = DMPCrypto.from_private_bytes(bytes.fromhex("11" * 32))
@@ -76,7 +79,7 @@ def test_blocked_post_and_author_hidden(make, tmp_path):
     s.add_local(b, wb, NOW)
     s.add_local(c, wc, NOW)
     assert [r.post_id for r in s.list_feed(NOW)] == [c.post_id_hex]
-    assert s.index_wires(NOW) == [wc]
+    assert s.index_wires("example.com", NOW) == [wc]
     assert s.is_blocked(a) and s.is_blocked(b) and not s.is_blocked(c)
     bl.write_text("author:bob@peer.test\n")
     s.sweep(NOW)
@@ -100,29 +103,142 @@ def test_index_is_local_only_and_byte_bounded(make):
     rem, wr = _mk(2, NOW - 4, username="bob", zone="peer.test")
     s.add_local(loc, wl, NOW)
     s.ingest_remote("peer.test", [(rem, wr)], NOW)
-    assert s.index_wires(NOW) == [wl]
+    assert s.index_wires("example.com", NOW) == [wl]
     older, wo = _mk(3, NOW - 10)
     s.add_local(older, wo, NOW)
-    assert s.index_wires(NOW) == [wl, wo]
-    assert s.index_wires(NOW, byte_budget=len(wl) + len(wo) - 1) == [wl]
+    assert s.index_wires("example.com", NOW) == [wl, wo]
+    assert s.index_wires("example.com", NOW, byte_budget=len(wl) + len(wo) - 1) == [wl]
 
 
 def test_delete_local_checks_author(make):
     s = make()
     p, w = _mk(1, NOW)
     s.add_local(p, w, NOW)
-    assert s.delete_local("mallory", w) is False
+    assert s.delete_local("mallory", "example.com", w) is False
+    assert s.delete_local("alice", "other.test", w) is False
     assert len(s.list_feed(NOW)) == 1
-    assert s.delete_local("alice", w) is True
+    assert s.delete_local("alice", "example.com", w) is True
     assert s.list_feed(NOW) == []
 
 
 def test_count_local_since(make):
+    # Counted by when the node received the post, not the post's own ts.
     s = make(max_age_seconds=10**6)
     for i, off in enumerate((10, 5, 90000), start=1):
         p, w = _mk(i, NOW - off)
+        s.add_local(p, w, NOW - off)
+    assert s.count_local_since("alice", "example.com", NOW - 86400) == 2
+
+
+def test_backdated_posts_still_count(make):
+    s = make(max_age_seconds=10**6)
+    for i in range(1, 4):
+        p, w = _mk(i, NOW - 2 * 86400)
         s.add_local(p, w, NOW)
-    assert s.count_local_since("alice", NOW - 86400) == 2
+    assert s.count_local_since("alice", "example.com", NOW - 86400) == 3
+
+
+def test_add_local_batch_enforces_limit_atomically(make):
+    s = make()
+    batch = [_mk(i, NOW - 5) for i in range(1, 4)]
+    assert not s.add_local_batch("alice", "example.com", batch, NOW, daily_limit=2)
+    assert s.list_feed(NOW) == []
+    assert s.count_local_since("alice", "example.com", NOW - 86400) == 0
+    assert s.add_local_batch("alice", "example.com", batch[:2], NOW, daily_limit=2)
+    # Re-sending posts already stored adds nothing and costs nothing.
+    assert s.add_local_batch("alice", "example.com", batch[:2], NOW, daily_limit=2)
+    assert not s.add_local_batch("alice", "example.com", batch, NOW, daily_limit=2)
+    assert len(s.list_feed(NOW)) == 2
+
+
+def test_add_local_batch_applies_deletes_in_same_transaction(make):
+    s = make()
+    a, wa = _mk(1, NOW - 5)
+    b, wb = _mk(2, NOW - 4)
+    assert s.add_local_batch("alice", "example.com", [(a, wa)], NOW, daily_limit=1)
+    # Refused batch: the delete is not applied either.
+    assert not s.add_local_batch(
+        "alice", "example.com", [(b, wb)], NOW, daily_limit=1, deletes=[wa]
+    )
+    assert [r.wire for r in s.list_feed(NOW)] == [wa]
+    assert s.add_local_batch(
+        "alice", "example.com", [], NOW, daily_limit=1, deletes=[wa]
+    )
+    assert s.list_feed(NOW) == []
+
+
+def test_add_local_batch_rejects_foreign_post(make):
+    s = make()
+    p, w = _mk(1, NOW - 5, username="bob")
+    with pytest.raises(ValueError):
+        s.add_local_batch("alice", "example.com", [(p, w)], NOW, daily_limit=5)
+    assert s.list_feed(NOW) == []
+
+
+def test_add_local_batch_concurrent_threads_respect_limit(make):
+    s = make(feed_size=100)
+    barrier = threading.Barrier(8)
+
+    def worker(t):
+        barrier.wait()
+        for j in range(5):
+            p, w = _mk(t * 5 + j + 1, NOW - 5)
+            s.add_local_batch("alice", "example.com", [(p, w)], NOW, daily_limit=20)
+
+    threads = [threading.Thread(target=worker, args=(t,)) for t in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(s.list_feed(NOW)) == 20
+    assert s.count_local_since("alice", "example.com", NOW - 86400) == 20
+
+
+def test_store_is_zone_scoped(make):
+    s = make()
+    a, wa = _mk(1, NOW - 5, zone="a.test")
+    b, wb = _mk(2, NOW - 4, zone="b.test")
+    assert s.add_local_batch("alice", "a.test", [(a, wa)], NOW, daily_limit=1)
+    assert s.add_local_batch("alice", "b.test", [(b, wb)], NOW, daily_limit=1)
+    assert s.index_wires("a.test", NOW) == [wa]
+    assert s.index_wires("b.test", NOW) == [wb]
+    assert s.local_wires_for("alice", "a.test", NOW) == [wa]
+    assert s.count_local_since("alice", "a.test", NOW - 86400) == 1
+    owner_a = wall_rrset_name("alice", "a.test")
+    assert s.local_author_for_owner(owner_a, "a.test") == "alice"
+    assert s.local_author_for_owner(owner_a.upper() + ".", "a.test") == "alice"
+    assert s.local_author_for_owner(owner_a, "b.test") is None
+    assert s.delete_local("alice", "b.test", wa) is False
+    assert s.local_wires_for("alice", "a.test", NOW) == [wa]
+
+
+def test_owner_lookup_is_indexed(make):
+    s = make()
+    cols = {r[1] for r in s._conn.execute("PRAGMA table_info(posts)")}
+    assert "owner" in cols
+    indexed = set()
+    for idx in s._conn.execute("PRAGMA index_list(posts)").fetchall():
+        info = s._conn.execute(f"PRAGMA index_info({idx[1]})").fetchall()
+        if info and info[0][2] == "owner":
+            indexed.add(idx[1])
+    assert indexed
+
+
+def test_v2_database_is_rebuilt(tmp_path):
+    path = str(tmp_path / "old.db")
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE posts (post_id TEXT)")
+    conn.execute("CREATE TABLE post_log (username TEXT NOT NULL, ts INTEGER)")
+    conn.execute("PRAGMA user_version = 2")
+    conn.commit()
+    conn.close()
+    s = WallStore(path, max_age_seconds=1000, feed_size=50)
+    try:
+        p, w = _mk(1, NOW - 5)
+        assert s.add_local_batch("alice", "example.com", [(p, w)], NOW, daily_limit=1)
+        assert s._conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    finally:
+        s.close()
 
 
 def test_absence_rule_removes_deleted_keeps_older(make):
@@ -201,4 +317,4 @@ def test_daily_count_survives_pruning(make):
         s.add_local(p, w, NOW)
     s.sweep(NOW)
     assert len(s.list_feed(NOW)) == 2
-    assert s.count_local_since("alice", NOW - 86400) == 3
+    assert s.count_local_since("alice", "example.com", NOW - 86400) == 3

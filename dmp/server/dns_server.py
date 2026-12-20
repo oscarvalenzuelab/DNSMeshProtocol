@@ -94,7 +94,6 @@ DEFAULT_UPDATE_MAX_VALUES_PER_NAME = 256
 # timestamp may be.
 DEFAULT_WALL_TTL = 300
 WALL_CLOCK_SKEW_SECONDS = 300
-WALL_DAY_SECONDS = 86400
 _WALL_OWNER_RE = re.compile(r"wall\.id-[0-9a-f]{16}")
 
 
@@ -361,12 +360,12 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             if not zone_n:
                 continue
             if qname == wall_index_name(zone_n):
-                return store.index_wires(now)
+                return store.index_wires(zone_n, now)
             if is_wall_owner(qname, zone_n):
-                username = store.local_author_for_owner(qname)
+                username = store.local_author_for_owner(qname, zone_n)
                 if username is None:
                     return []
-                return store.local_wires_for(username, now)
+                return store.local_wires_for(username, zone_n, now)
         return None
 
     def _build_response(self, query: dns.message.Message) -> dns.message.Message:
@@ -920,22 +919,30 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             return response
         subject = (key.subject or "").strip().lower()
         spk_hex = (key.registered_spk or "").strip().lower()
-        username, at, _host = subject.partition("@")
-        if not at or not username or not spk_hex:
+        username, at, host = subject.partition("@")
+        # The key's subject binds it to one user in one zone; a key for
+        # ``alice@other.zone`` never writes this zone's wall.
+        if (
+            not at
+            or not username
+            or not spk_hex
+            or _normalize_zone(host) != _normalize_zone(zone_text)
+        ):
             response.set_rcode(dns.rcode.REFUSED)
             return response
 
-        policy = getattr(self.server, "wall_policy", None) or WallPolicy()
+        policy: WallPolicy = self.server.wall_policy
         own_owner = _normalize_zone(wall_rrset_name(username, zone_text))
         now = int(time.time())
-        planned: List[Tuple[str, Optional[WallPost], str]] = []
+        adds: List[Tuple[WallPost, str]] = []
+        deletes: List[str] = []
         for op, owner, value, _ttl in ops:
             if _normalize_zone(owner) != own_owner or value is None:
                 # Someone else's wall, or a delete of the whole name.
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
             if op == "delete":
-                planned.append(("delete", None, value))
+                deletes.append(value)
                 continue
             post = WallPost.parse_and_verify(value)
             if (
@@ -951,33 +958,28 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             ):
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
-            planned.append(("add", post, value))
+            adds.append((post, value))
 
-        adds = sum(1 for op, _p, _v in planned if op == "add")
-        if adds:
-            if not policy.may_post(username):
-                response.set_rcode(dns.rcode.REFUSED)
-                return response
-            try:
-                used = store.count_local_since(username, now - WALL_DAY_SECONDS)
-            except Exception:
-                log.exception("wall_store.count_local_since raised")
-                response.set_rcode(dns.rcode.SERVFAIL)
-                return response
-            if used + adds > policy.daily_limit:
-                response.set_rcode(dns.rcode.REFUSED)
-                return response
-
+        if adds and not policy.may_post(username):
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
+        # The daily-limit check and every write happen in one store
+        # transaction, so parallel packets cannot both pass the check.
         try:
-            for op, post, value in planned:
-                if op == "add":
-                    store.add_local(post, value, now)
-                else:
-                    store.delete_local(username, value)
+            ok = store.add_local_batch(
+                username,
+                zone_text,
+                adds,
+                now,
+                daily_limit=policy.daily_limit,
+                deletes=deletes,
+            )
         except Exception:
             log.exception("wall_store raised during UPDATE apply; SERVFAIL")
             response.set_rcode(dns.rcode.SERVFAIL)
             return response
+        if not ok:
+            response.set_rcode(dns.rcode.REFUSED)
         return response
 
 
@@ -1769,6 +1771,8 @@ class DMPDnsServer:
         # Public wall. With ``wall_store`` set, ``wall.id-<hash>.<zone>``
         # and ``_dnsmesh-wall.<zone>`` are answered from it and wall
         # UPDATEs land in it; without it nothing about the server changes.
+        if wall_store is not None and wall_policy is None:
+            raise ValueError("wall_store needs a wall_policy")
         self.wall_store = wall_store
         self.wall_policy = wall_policy
         self.wall_ttl = int(wall_ttl)

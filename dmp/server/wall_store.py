@@ -12,20 +12,21 @@ import os
 import sqlite3
 import threading
 from dataclasses import dataclass
-from typing import List, Optional, Set, Tuple
+from typing import List, Optional, Sequence, Set, Tuple
 
 from dmp.core.wall import WallPost, wall_rrset_name
 
 logger = logging.getLogger(__name__)
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _LOG_WINDOW_SECONDS = 86400
 
-_SCHEMA_V2 = """
+_SCHEMA_V3 = """
 CREATE TABLE IF NOT EXISTS posts (
     post_id TEXT NOT NULL,
     username TEXT NOT NULL,
     zone TEXT NOT NULL,
+    owner TEXT NOT NULL,
     origin TEXT NOT NULL,
     ts INTEGER NOT NULL,
     text TEXT NOT NULL,
@@ -36,12 +37,22 @@ CREATE TABLE IF NOT EXISTS posts (
 );
 CREATE INDEX IF NOT EXISTS posts_ts ON posts(ts);
 CREATE INDEX IF NOT EXISTS posts_origin ON posts(origin, ts);
+CREATE INDEX IF NOT EXISTS posts_owner ON posts(owner, zone);
 CREATE TABLE IF NOT EXISTS post_log (
     username TEXT NOT NULL,
+    zone TEXT NOT NULL,
     ts INTEGER NOT NULL
 );
-CREATE INDEX IF NOT EXISTS post_log_user ON post_log(username, ts);
+CREATE INDEX IF NOT EXISTS post_log_user ON post_log(username, zone, ts);
 """
+
+
+def _norm(name: str) -> str:
+    return (name or "").strip().rstrip(".").lower()
+
+
+def _owner_of(username: str, zone: str) -> str:
+    return _norm(wall_rrset_name(username, zone))
 
 
 @dataclass(frozen=True)
@@ -86,12 +97,14 @@ class WallStore:
                 f"{cur_version}, but this binary only understands up to "
                 f"{_SCHEMA_VERSION}."
             )
-        if cur_version < 2:
-            # v1 keyed posts on post_id alone (squattable); nothing shipped,
-            # so rebuild rather than carry rows across.
+        if cur_version < 3:
+            # v1 keyed posts on post_id alone (squattable); v2 had no owner
+            # column and a post_log without zone. Nothing shipped, so
+            # rebuild rather than carry rows across.
             self._conn.execute("DROP TABLE IF EXISTS posts")
-            self._conn.executescript(_SCHEMA_V2)
-            self._conn.execute("PRAGMA user_version = 2")
+            self._conn.execute("DROP TABLE IF EXISTS post_log")
+            self._conn.executescript(_SCHEMA_V3)
+            self._conn.execute("PRAGMA user_version = 3")
 
     # ------------------------------------------------------------------
     # block list
@@ -133,36 +146,103 @@ class WallStore:
     # writes
     # ------------------------------------------------------------------
 
+    def _insert_local(self, post: WallPost, wire: str, now: int) -> bool:
+        """Insert one local post and log it at receive time; caller holds
+        the lock and commits. True when the row is new."""
+        cur = self._conn.execute(
+            """INSERT OR IGNORE INTO posts
+               (post_id, username, zone, owner, origin, ts, text, wire,
+                received_at, local)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+            (
+                post.post_id_hex,
+                post.username,
+                post.zone,
+                _owner_of(post.username, post.zone),
+                post.zone,
+                int(post.ts),
+                post.text,
+                wire,
+                int(now),
+            ),
+        )
+        if cur.rowcount <= 0:
+            return False
+        # Logged at the node's receive time, so a backdated post still
+        # counts against today's limit.
+        self._conn.execute(
+            "INSERT INTO post_log (username, zone, ts) VALUES (?, ?, ?)",
+            (post.username, post.zone, int(now)),
+        )
+        return True
+
     def add_local(self, post: WallPost, wire: str, now: int) -> None:
         with self._lock:
-            cur = self._conn.execute(
-                """INSERT OR IGNORE INTO posts
-                   (post_id, username, zone, origin, ts, text, wire,
-                    received_at, local)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)""",
-                (
-                    post.post_id_hex,
-                    post.username,
-                    post.zone,
-                    post.zone,
-                    int(post.ts),
-                    post.text,
-                    wire,
-                    int(now),
-                ),
-            )
-            if cur.rowcount > 0:
-                self._conn.execute(
-                    "INSERT INTO post_log (username, ts) VALUES (?, ?)",
-                    (post.username, int(post.ts)),
-                )
+            self._insert_local(post, wire, now)
             self._conn.commit()
 
-    def delete_local(self, author_username: str, wire: str) -> bool:
+    def add_local_batch(
+        self,
+        username: str,
+        zone: str,
+        posts: Sequence[Tuple[WallPost, str]],
+        now: int,
+        *,
+        daily_limit: int,
+        deletes: Sequence[str] = (),
+    ) -> bool:
+        """Check the daily limit and write a packet's posts and deletes as
+        one transaction.
+
+        Posts already stored cost nothing. When the new posts would take
+        ``username@zone`` past ``daily_limit`` in the last day, nothing is
+        written (deletes included) and the result is False.
+        """
+        for post, _wire in posts:
+            if post.username != username or post.zone != zone:
+                raise ValueError("post author does not match the batch author")
+        with self._lock:
+            try:
+                fresh: List[Tuple[WallPost, str]] = []
+                seen: Set[str] = set()
+                for post, wire in posts:
+                    if post.post_id_hex in seen:
+                        continue
+                    seen.add(post.post_id_hex)
+                    exists = self._conn.execute(
+                        "SELECT 1 FROM posts WHERE username = ? AND zone = ? "
+                        "AND post_id = ?",
+                        (username, zone, post.post_id_hex),
+                    ).fetchone()
+                    if exists is None:
+                        fresh.append((post, wire))
+                used = self._conn.execute(
+                    "SELECT COUNT(*) FROM post_log "
+                    "WHERE username = ? AND zone = ? AND ts >= ?",
+                    (username, zone, int(now) - _LOG_WINDOW_SECONDS),
+                ).fetchone()[0]
+                if fresh and int(used) + len(fresh) > int(daily_limit):
+                    return False
+                for wire in deletes:
+                    self._conn.execute(
+                        "DELETE FROM posts WHERE local = 1 AND username = ? "
+                        "AND zone = ? AND wire = ?",
+                        (username, zone, wire),
+                    )
+                for post, wire in fresh:
+                    self._insert_local(post, wire, now)
+                self._conn.commit()
+                return True
+            except BaseException:
+                self._conn.rollback()
+                raise
+
+    def delete_local(self, author_username: str, zone: str, wire: str) -> bool:
         with self._lock:
             cur = self._conn.execute(
-                "DELETE FROM posts WHERE local = 1 AND username = ? AND wire = ?",
-                (author_username, wire),
+                "DELETE FROM posts WHERE local = 1 AND username = ? AND zone = ? "
+                "AND wire = ?",
+                (author_username, zone, wire),
             )
             self._conn.commit()
             return cur.rowcount > 0
@@ -175,13 +255,14 @@ class WallStore:
             for post, wire in posts:
                 cur = self._conn.execute(
                     """INSERT OR IGNORE INTO posts
-                       (post_id, username, zone, origin, ts, text, wire,
-                        received_at, local)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                       (post_id, username, zone, owner, origin, ts, text,
+                        wire, received_at, local)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
                     (
                         post.post_id_hex,
                         post.username,
                         post.zone,
+                        _owner_of(post.username, post.zone),
                         origin_zone,
                         int(post.ts),
                         post.text,
@@ -228,11 +309,12 @@ class WallStore:
     # reads
     # ------------------------------------------------------------------
 
-    def count_local_since(self, username: str, since: int) -> int:
+    def count_local_since(self, username: str, zone: str, since: int) -> int:
         with self._lock:
             row = self._conn.execute(
-                "SELECT COUNT(*) FROM post_log WHERE username = ? AND ts >= ?",
-                (username, int(since)),
+                "SELECT COUNT(*) FROM post_log "
+                "WHERE username = ? AND zone = ? AND ts >= ?",
+                (username, zone, int(since)),
             ).fetchone()
         return int(row[0])
 
@@ -256,27 +338,28 @@ class WallStore:
         rows = self._rows("ts >= ?", (int(now) - self._max_age,))
         return rows[: self._feed_size]
 
-    def local_wires_for(self, username: str, now: int) -> List[str]:
+    def local_wires_for(self, username: str, zone: str, now: int) -> List[str]:
         rows = self._rows(
-            "local = 1 AND username = ? AND ts >= ?",
-            (username, int(now) - self._max_age),
+            "local = 1 AND username = ? AND zone = ? AND ts >= ?",
+            (username, zone, int(now) - self._max_age),
         )
         return [r.wire for r in rows]
 
-    def local_author_for_owner(self, owner: str) -> Optional[str]:
-        """Username of the local author whose wall name is ``owner``, if any."""
-        target = (owner or "").strip().rstrip(".").lower()
+    def local_author_for_owner(self, owner: str, zone: str) -> Optional[str]:
+        """Username of the local author in ``zone`` whose wall name is ``owner``."""
         with self._lock:
-            rows = self._conn.execute(
-                "SELECT DISTINCT username, zone FROM posts WHERE local = 1"
-            ).fetchall()
-        for username, zone in rows:
-            if wall_rrset_name(username, zone).lower() == target:
-                return username
-        return None
+            row = self._conn.execute(
+                "SELECT username FROM posts WHERE owner = ? AND zone = ? "
+                "AND local = 1 LIMIT 1",
+                (_norm(owner), _norm(zone)),
+            ).fetchone()
+        return row[0] if row else None
 
-    def index_wires(self, now: int, byte_budget: int = 48000) -> List[str]:
-        rows = self._rows("local = 1 AND ts >= ?", (int(now) - self._max_age,))
+    def index_wires(self, zone: str, now: int, byte_budget: int = 48000) -> List[str]:
+        rows = self._rows(
+            "local = 1 AND zone = ? AND ts >= ?",
+            (zone, int(now) - self._max_age),
+        )
         out: List[str] = []
         total = 0
         for r in rows[: self._feed_size]:

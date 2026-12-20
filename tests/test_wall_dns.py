@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 
 import dns.message
@@ -42,24 +43,26 @@ def wall_store(tmp_path):
 
 
 def _start(record_store, keystore, **kwargs):
+    if kwargs.get("wall_store") is not None:
+        kwargs.setdefault("wall_policy", WallPolicy())
+    kwargs.setdefault("allowed_zones", (ZONE,))
     server = DMPDnsServer(
         record_store,
         host="127.0.0.1",
         port=_free_udp_port(),
         writer=record_store,
         tsig_keystore=keystore,
-        allowed_zones=(ZONE,),
         **{"tcp_enabled": False, **kwargs},
     )
     server.start()
     return server
 
 
-def _key(keystore, username, crypto, *, subject=None, spk=None):
+def _key(keystore, username, crypto, *, subject=None, spk=None, zone=ZONE, name=None):
     return keystore.mint(
-        name=username,
-        allowed_suffixes=(identity_domain(username, ZONE),),
-        subject=f"{username}@{ZONE}" if subject is None else subject,
+        name=name or username,
+        allowed_suffixes=(identity_domain(username, zone),),
+        subject=f"{username}@{zone}" if subject is None else subject,
         registered_spk=(
             crypto.get_signing_public_key_bytes().hex() if spk is None else spk
         ),
@@ -91,8 +94,8 @@ def _abs(owner):
     return dns.name.from_text(owner.rstrip(".") + ".")
 
 
-def _update(key, *, adds=(), delete_values=(), delete_names=()):
-    upd = dns.update.UpdateMessage(ZONE)
+def _update(key, *, adds=(), delete_values=(), delete_names=(), zone=ZONE):
+    upd = dns.update.UpdateMessage(zone)
     for owner, value in adds:
         upd.add(_abs(owner), 300, _txt(value))
     for owner, value in delete_values:
@@ -141,9 +144,9 @@ def test_local_author_for_owner(wall_store):
     now = int(time.time())
     wire = _wire(ALICE)
     wall_store.add_local(WallPost.parse_and_verify(wire), wire, now)
-    assert wall_store.local_author_for_owner(ALICE_WALL) == "alice"
-    assert wall_store.local_author_for_owner(ALICE_WALL.upper() + ".") == "alice"
-    assert wall_store.local_author_for_owner(wall_rrset_name("bob", ZONE)) is None
+    assert wall_store.local_author_for_owner(ALICE_WALL, ZONE) == "alice"
+    assert wall_store.local_author_for_owner(ALICE_WALL.upper() + ".", ZONE) == "alice"
+    assert wall_store.local_author_for_owner(wall_rrset_name("bob", ZONE), ZONE) is None
 
 
 def test_post_accepted_and_served_with_300_ttl(record_store, keystore, wall_store):
@@ -249,12 +252,16 @@ def test_future_post_refused_beyond_skew(
         ok = _send(
             server, _update(key, adds=[(ALICE_WALL, _wire(ALICE, ts=now + 299))])
         )
+        edge = _send(
+            server, _update(key, adds=[(ALICE_WALL, _wire(ALICE, ts=now + 300))])
+        )
         late = _send(
             server, _update(key, adds=[(ALICE_WALL, _wire(ALICE, ts=now + 301))])
         )
     finally:
         server.stop()
     assert ok == dns.rcode.NOERROR
+    assert edge == dns.rcode.NOERROR
     assert late == dns.rcode.REFUSED
 
 
@@ -397,7 +404,8 @@ def test_delete_of_other_users_post_does_nothing(record_store, keystore, wall_st
     finally:
         server.stop()
     assert rc_alices == dns.rcode.REFUSED
-    assert rc_own in (dns.rcode.NOERROR, dns.rcode.REFUSED)
+    # A delete at bob's own wall name is allowed and matches nothing.
+    assert rc_own == dns.rcode.NOERROR
     assert len(wall_store.list_feed(int(time.time()))) == 1
 
 
@@ -502,3 +510,117 @@ def test_post_and_query_over_tcp(record_store, keystore, wall_store):
     assert rc == dns.rcode.NOERROR
     assert _values(resp) == [wire]
     assert resp.answer[0].ttl == 300
+
+
+def test_wall_store_without_policy_is_refused(record_store, wall_store):
+    with pytest.raises(ValueError):
+        DMPDnsServer(record_store, port=0, wall_store=wall_store)
+
+
+def test_key_for_another_zone_refused(record_store, keystore, wall_store):
+    key = _key(keystore, "alice", ALICE, subject="alice@other.zone")
+    server = _start(record_store, keystore, wall_store=wall_store)
+    try:
+        rc = _send(server, _update(key, adds=[(ALICE_WALL, _wire(ALICE))]))
+    finally:
+        server.stop()
+    assert rc == dns.rcode.REFUSED
+    assert wall_store.list_feed(int(time.time())) == []
+
+
+def test_two_zones_never_mix(record_store, keystore, wall_store):
+    other = "other.test"
+    key_a = _key(keystore, "alice", ALICE)
+    key_b = _key(keystore, "alice", ALICE, zone=other, name="alice-other")
+    wire_a = _wire(ALICE)
+    wire_b = _wire(ALICE, zone=other)
+    server = _start(
+        record_store,
+        keystore,
+        wall_store=wall_store,
+        wall_policy=WallPolicy(daily_limit=1),
+        allowed_zones=(ZONE, other),
+    )
+    try:
+        rc_a = _send(server, _update(key_a, adds=[(ALICE_WALL, wire_a)]))
+        rc_b = _send(
+            server,
+            _update(
+                key_b, adds=[(wall_rrset_name("alice", other), wire_b)], zone=other
+            ),
+        )
+        idx_a = _query(server, wall_index_name(ZONE))
+        own_a = _query(server, ALICE_WALL)
+        idx_b = _query(server, wall_index_name(other))
+    finally:
+        server.stop()
+    # The daily limit of 1 is per (user, zone): both posts land.
+    assert rc_a == dns.rcode.NOERROR
+    assert rc_b == dns.rcode.NOERROR
+    assert _values(idx_a) == [wire_a]
+    assert _values(own_a) == [wire_a]
+    assert _values(idx_b) == [wire_b]
+
+
+def test_concurrent_packets_respect_daily_limit(record_store, keystore, wall_store):
+    key = _key(keystore, "alice", ALICE)
+    server = _start(
+        record_store,
+        keystore,
+        wall_store=wall_store,
+        wall_policy=WallPolicy(daily_limit=20, feed_size=100),
+    )
+    wires = [[_wire(ALICE) for _ in range(5)] for _ in range(8)]
+    barrier = threading.Barrier(8)
+
+    def worker(batch):
+        barrier.wait()
+        for w in batch:
+            _send(server, _update(key, adds=[(ALICE_WALL, w)]))
+
+    try:
+        threads = [threading.Thread(target=worker, args=(b,)) for b in wires]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    finally:
+        server.stop()
+    assert len(wall_store.list_feed(int(time.time()))) == 20
+
+
+def test_non_wall_answer_keeps_server_ttl(record_store, keystore, wall_store):
+    record_store.publish_txt_record("foo.example.com", "v=dmp1;t=x", ttl=60)
+    server = _start(record_store, keystore, wall_store=wall_store)
+    try:
+        resp = _query(server, "foo.example.com")
+    finally:
+        server.stop()
+    assert _values(resp) == ["v=dmp1;t=x"]
+    assert resp.answer[0].ttl == server.ttl
+    assert server.ttl != 300
+
+
+def test_blocked_local_post_not_served(record_store, keystore, tmp_path):
+    key = _key(keystore, "alice", ALICE)
+    wire = _wire(ALICE)
+    post = WallPost.parse_and_verify(wire)
+    bl = tmp_path / "block.txt"
+    bl.write_text(post.post_id_hex + "\n")
+    store = WallStore(
+        str(tmp_path / "blocked.db"),
+        max_age_seconds=2592000,
+        feed_size=50,
+        blocklist_path=str(bl),
+    )
+    server = _start(record_store, keystore, wall_store=store)
+    try:
+        rc = _send(server, _update(key, adds=[(ALICE_WALL, wire)]))
+        own = _query(server, ALICE_WALL)
+        idx = _query(server, wall_index_name(ZONE))
+    finally:
+        server.stop()
+        store.close()
+    assert rc == dns.rcode.NOERROR
+    assert own.rcode() == dns.rcode.NXDOMAIN
+    assert idx.rcode() == dns.rcode.NXDOMAIN
