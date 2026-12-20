@@ -29,15 +29,19 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-      # To dispatch CI and security on the refresh branch, and mark them
-      # pending on the pull request, below.
-      actions: write
-      statuses: write
+      # Nothing else. This job resolves against live PyPI, where an sdist's
+      # build code runs, so dispatching the checks and posting statuses is
+      # done by the `dispatch` and `gate` jobs below, which install nothing.
     outputs:
       operation: ${{ steps.cpr.outputs.pull-request-operation }}
       head-sha: ${{ steps.cpr.outputs.pull-request-head-sha }}
+      branch: ${{ steps.cpr.outputs.pull-request-branch }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          # create-pull-request authenticates its own push from its token
+          # input, so no token needs to sit in .git/config while pip runs.
+          persist-credentials: false
 
       - uses: actions/setup-python@v7
         with:
@@ -96,24 +100,32 @@ jobs:
             `pull_request` runs of a pull request authored by github-actions
             are held for approval and never execute.
 
-      - name: Run the pull request's checks
-        # The pull_request runs of this pull request are held for approval,
-        # because github-actions authored it, so they never execute and the
-        # refresh cannot be gated (#207; #204 sat five weeks that way with the
-        # fix #206 was red for). A workflow_dispatch run started with
-        # GITHUB_TOKEN does execute, on the branch head, but the pull request's
-        # status rollup leaves it out, so the `gate` job below carries each
-        # verdict onto the pull request as a commit status. Pending first, so a
-        # gate that never reports leaves the pull request unfinished rather than
-        # green. tests/test_lockfile_refresh_gate.py keeps this list equal to
-        # the workflows with a pull_request trigger.
-        if: >-
-          steps.cpr.outputs.pull-request-operation == 'created' ||
-          steps.cpr.outputs.pull-request-operation == 'updated'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          BRANCH: deps/lockfile-refresh
-          SHA: ${{ steps.cpr.outputs.pull-request-head-sha }}
+  dispatch:
+    name: start the refresh pull request's checks
+    needs: [refresh]
+    # The pull_request runs of the refresh pull request are held for approval,
+    # because github-actions authored it, so they never execute and the
+    # refresh cannot be gated (#207; #204 sat five weeks that way with the fix
+    # #206 was red for). A workflow_dispatch run started with GITHUB_TOKEN does
+    # execute, on the branch head, but the pull request's status rollup leaves
+    # it out, so the `gate` job carries each verdict onto the pull request as a
+    # commit status. tests/test_lockfile_refresh_gate.py keeps the list of
+    # workflows here equal to the workflows with a pull_request trigger.
+    if: >-
+      needs.refresh.outputs.operation == 'created' ||
+      needs.refresh.outputs.operation == 'updated'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+      statuses: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      SHA: ${{ needs.refresh.outputs.head-sha }}
+    steps:
+      - name: Mark each check pending on the pull request
+        # Pending first, so a gate that never reports leaves the pull request
+        # unfinished rather than green.
+        id: pending
         run: |
           set -euo pipefail
           for wf in ci.yml security.yml; do
@@ -121,15 +133,35 @@ jobs:
               -f state=pending -f context="refresh gate / $wf" \
               -f description="dispatched; waiting for the run" >/dev/null
           done
+
+      - name: Dispatch the checks on the refresh branch
+        env:
+          BRANCH: ${{ needs.refresh.outputs.branch }}
+        run: |
+          set -euo pipefail
           gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH"
           gh workflow run security.yml --repo "$GITHUB_REPOSITORY" --ref "$BRANCH" -f gate=true
 
+      - name: Replace the pending statuses when the dispatch failed
+        # `gate` is skipped when this job fails, so nothing else would ever
+        # replace a pending status. Only when the pending step actually ran:
+        # if it failed before posting, there is nothing to replace. Every
+        # check is marked, including one whose dispatch may have gone through,
+        # because no verdict for it will be posted either.
+        if: failure() && steps.pending.outcome != 'skipped'
+        run: |
+          for wf in ci.yml security.yml; do
+            gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" \
+              -f state=error -f context="refresh gate / $wf" \
+              -f description="the refresh could not dispatch its checks; see the refresh run" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              >/dev/null || echo "::error::could not mark $wf as errored on $SHA"
+          done
+
   gate:
     name: gate the refresh pull request
-    needs: [refresh]
-    if: >-
-      needs.refresh.outputs.operation == 'created' ||
-      needs.refresh.outputs.operation == 'updated'
+    needs: [refresh, dispatch]
+    if: needs.dispatch.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -190,7 +222,7 @@ jobs:
 
   report:
     name: report an unattended failure
-    needs: [refresh, gate]
+    needs: [refresh, dispatch, gate]
     # `always()` so this job runs whatever `refresh` did. Both outcomes have
     # work: a failure opens or updates the issue, and a success closes it, which
     # is what makes an open issue mean "currently red" rather than "was red
@@ -228,6 +260,9 @@ jobs:
       issues: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          # Only the local action is needed; it takes its token as an input.
+          persist-credentials: false
 
       - uses: ./.github/actions/report-ci-failure
         with:
