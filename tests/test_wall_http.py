@@ -131,3 +131,117 @@ def test_root_links_to_wall(wall_api):
     api, _ = wall_api
     r = requests.get(_base(api) + "/", timeout=5)
     assert 'href="/wall"' in r.text and "Public wall" in r.text
+
+
+def test_root_page_without_wall_has_no_stray_blank_line():
+    api = DMPHttpApi(InMemoryDNSStore(), host="127.0.0.1", port=_free_port())
+    api.start()
+    try:
+        r = requests.get(_base(api) + "/", timeout=5)
+    finally:
+        api.stop()
+    assert "wall" not in r.text.lower()
+    assert "/stats</a></li>\n</ul>" in r.text
+
+
+def test_root_hides_wall_link_without_policy(tmp_path):
+    wall = WallStore(str(tmp_path / "w.db"), max_age_seconds=86400, feed_size=100)
+    api = DMPHttpApi(
+        InMemoryDNSStore(),
+        host="127.0.0.1",
+        port=_free_port(),
+        wall_store=wall,
+        wall_zone=ZONE,
+    )
+    api.start()
+    try:
+        r = requests.get(_base(api) + "/", timeout=5)
+        assert 'href="/wall"' not in r.text
+        assert requests.get(_base(api) + "/wall", timeout=5).status_code == 404
+    finally:
+        api.stop()
+        wall.close()
+
+
+def test_policy_refuses_everyone_without_a_zone(tmp_path):
+    wall = WallStore(str(tmp_path / "w.db"), max_age_seconds=86400, feed_size=100)
+    api = DMPHttpApi(
+        InMemoryDNSStore(),
+        host="127.0.0.1",
+        port=_free_port(),
+        wall_store=wall,
+        wall_policy=WallPolicy(),
+        wall_zone="",
+    )
+    api.start()
+    try:
+        d = requests.get(_base(api) + "/v1/wall/policy?user=alice", timeout=5).json()
+        assert d["allowed"] is False
+        assert d["remaining"] == 0
+        page = requests.get(_base(api) + "/wall", timeout=5).text
+        assert "Public wall \u2014 <" not in page
+        assert (
+            "Public wall \u2014</" not in page and "Public wall \u2014 </" not in page
+        )
+    finally:
+        api.stop()
+        wall.close()
+
+
+def test_wall_routes_return_500_when_the_store_fails(wall_api, monkeypatch):
+    api, wall = wall_api
+
+    def boom(*a, **k):
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(wall, "list_feed", boom)
+    monkeypatch.setattr(wall, "count_local_since", boom)
+    for p in ("/v1/wall", "/wall", "/v1/wall/policy?user=alice"):
+        r = requests.get(_base(api) + p, timeout=5)
+        assert r.status_code == 500, p
+        assert r.json() == {"error": "internal error"}
+        assert "disk gone" not in r.text
+
+
+def test_wall_page_and_feed_escape_every_field(tmp_path):
+    from dmp.server.wall_html import render_wall_page
+    from dmp.server.wall_store import WallRow
+
+    nasty = "<script>x</script>\"'&"
+    row = WallRow("ab", f"{nasty}@z", nasty, 1, nasty, "w", False)
+    page = render_wall_page([row], zone=nasty, now=10)
+    esc = "&lt;script&gt;x&lt;/script&gt;&quot;&#x27;&amp;"
+    assert "<script>" not in page
+    assert page.count(esc) >= 4  # author, origin, text, zone (title + h1 add more)
+    assert f"<strong>{esc}@z</strong>" in page
+    assert f"<small>via {esc}</small>" in page
+    assert f'<div class="text">{esc}</div>' in page
+    assert f"<h1>Public wall \u2014 {esc}</h1>" in page
+
+
+def test_wall_routes_429_when_the_limiter_refuses(tmp_path):
+    class _Refuse:
+        enabled = True
+
+        def allow(self, key, cost=1.0):
+            return False
+
+    wall = WallStore(str(tmp_path / "w.db"), max_age_seconds=86400, feed_size=100)
+    api = DMPHttpApi(
+        InMemoryDNSStore(),
+        host="127.0.0.1",
+        port=_free_port(),
+        wall_store=wall,
+        wall_policy=WallPolicy(),
+        wall_zone=ZONE,
+    )
+    api.rate_limiter = _Refuse()
+    api.start()
+    try:
+        for p in ("/v1/wall", "/v1/wall/policy", "/wall"):
+            r = requests.get(_base(api) + p, timeout=5)
+            assert r.status_code == 429, p
+            assert r.json() == {"error": "rate limit exceeded"}
+    finally:
+        api.stop()
+        wall.close()

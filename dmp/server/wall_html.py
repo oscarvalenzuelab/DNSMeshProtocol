@@ -43,7 +43,7 @@ def render_wall_page(rows: List[WallRow], *, zone: str, now: int) -> str:
             f'<div class="text">{body}</div></li>'
         )
     listing = "<ul>" + "".join(items) + "</ul>" if items else "<p>No posts yet.</p>"
-    title = f"Public wall — {_esc(zone)}"
+    title = f"Public wall — {_esc(zone)}" if zone else "Public wall"
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
         f"<title>{title}</title>"

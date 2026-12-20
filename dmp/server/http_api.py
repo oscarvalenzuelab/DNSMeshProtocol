@@ -465,7 +465,10 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         blocked = self._wall_gate()
         if blocked is not None:
             return blocked
-        rows = self.server.wall_store.list_feed(int(time.time()))
+        try:
+            rows = self.server.wall_store.list_feed(int(time.time()))
+        except Exception:
+            return self._wall_failed("/v1/wall")
         payload = json.dumps(
             {
                 "zone": self.server.wall_zone,
@@ -499,11 +502,26 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         used = None
         if user is not None:
             now = int(time.time())
-            used = self.server.wall_store.count_local_since(
-                user, self.server.wall_zone.lower(), now - 86400
-            )
-        self._send_json(200, self.server.wall_policy.public_dict(user, used))
+            try:
+                used = self.server.wall_store.count_local_since(
+                    user, self.server.wall_zone.lower(), now - 86400
+                )
+            except Exception:
+                return self._wall_failed("/v1/wall/policy")
+        out = self.server.wall_policy.public_dict(user, used)
+        if user is not None and not self.server.wall_zone:
+            # No served zone: every wall UPDATE is refused, so say so.
+            out["allowed"] = False
+            out["remaining"] = 0
+        self._send_json(200, out)
         return 200
+
+    def _wall_failed(self, route: str) -> int:
+        log.exception(
+            "wall 500: route=%s remote=%s", route, self.client_address[0] or "-"
+        )
+        self._send_json(500, {"error": "internal error"})
+        return 500
 
     def _handle_wall_page(self) -> int:
         blocked = self._wall_gate()
@@ -512,7 +530,10 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         from dmp.server.wall_html import render_wall_page
 
         now = int(time.time())
-        rows = self.server.wall_store.list_feed(now)
+        try:
+            rows = self.server.wall_store.list_feed(now)
+        except Exception:
+            return self._wall_failed("/wall")
         data = render_wall_page(rows, zone=self.server.wall_zone, now=now).encode(
             "utf-8"
         )
@@ -604,8 +625,8 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
             )
 
         wall_line = (
-            '<li><strong>Wall:</strong> <a href="/wall">Public wall</a></li>'
-            if getattr(self.server, "wall_store", None) is not None
+            '<li><strong>Wall:</strong> <a href="/wall">Public wall</a></li>\n'
+            if self._wall_ready()
             else ""
         )
         records_line = (
@@ -779,8 +800,7 @@ pre {{ background: #f6f8fa; border: 1px solid #d1d9e0; padding: 0.6em 0.8em; bor
 {records_line}
 {spk_line}
 <li><strong>API:</strong> <a href="/health">/health</a> &middot; <a href="/stats">/stats</a></li>
-{wall_line}
-</ul>
+{wall_line}</ul>
 
 {registration_block}
 
