@@ -56,6 +56,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dmp.core.heartbeat import HeartbeatRecord  # noqa: E402
 from dmp.network.resolver_pool import ResolverPool  # noqa: E402
 from dmp.server.heartbeat_worker import (  # noqa: E402
+    DEFAULT_INTERVAL_SECONDS,
+    HEARTBEAT_FUTURE_SKEW_SECONDS,
+    heartbeat_freshness_seconds,
     heartbeat_rrset_name,
     seen_rrset_name,
 )
@@ -340,10 +343,19 @@ class AggregateResult:
     resolver_checks: List[ResolverCheck] = field(default_factory=list)
 
 
-def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult:
+def aggregate(
+    seeds: List[str],
+    *,
+    now: Optional[int] = None,
+    heartbeat_interval_seconds: int = DEFAULT_INTERVAL_SECONDS,
+) -> AggregateResult:
     """Query seed zones via DNS, verify, union, enrich. Returns the
-    full data set the JSON + HTML renderers consume."""
+    full data set the JSON + HTML renderers consume.
+
+    ``heartbeat_interval_seconds`` is the mesh's heartbeat refresh
+    interval; a heartbeat counts as live for three of them."""
     now_i = int(now) if now is not None else int(time.time())
+    window = heartbeat_freshness_seconds(heartbeat_interval_seconds)
     # Map (operator_spk_hex, endpoint) -> AggregatedNode (keep the
     # newest-ts wire on dedupe).
     pool: Dict[Tuple[str, str], AggregatedNode] = {}
@@ -362,10 +374,34 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             continue
         valid_seed_zones.append(zone)
         for source, wire in _fetch_zone_wires(reader, zone):
-            record = HeartbeatRecord.parse_and_verify(wire, now=now_i)
-            if record is None:
+            # Signature and exp are checked for every wire. The ts
+            # checks are done here rather than by parse_and_verify:
+            #   - future-dated beyond the clock-skew allowance: refused
+            #     for every source, so a wire cannot pin a node's ts or
+            #     an edge's last_seen_ts in the future;
+            #   - older than three heartbeat refresh intervals: not
+            #     live. A stale wire must not make a node look live, so
+            #     only live wires enter the node list or name a seed as
+            #     an edge's origin.
+            # A seen wire is a peer's heartbeat republished by the seed
+            # and keeps the peer's original ts, so it may be older than
+            # that and still record the edge; the edge is only
+            # published if both ends are listed as live nodes.
+            record = HeartbeatRecord.parse_and_verify(
+                wire, now=now_i, ts_skew_seconds=10**9
+            )
+            if record is None or record.ts - now_i > HEARTBEAT_FUTURE_SKEW_SECONDS:
                 continue
+            live = now_i - record.ts <= window
             spk_hex = bytes(record.operator_spk).hex()
+            if source == "seen":
+                from_spk = seed_self_spk.get(zone)
+                if from_spk and from_spk != spk_hex:
+                    edges[(from_spk, spk_hex)] = max(
+                        edges.get((from_spk, spk_hex), 0), int(record.ts)
+                    )
+            if not live:
+                continue
             key = (spk_hex, record.endpoint)
             existing = pool.get(key)
             if existing is None:
@@ -402,18 +438,11 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
                         wire=existing.wire,
                         last_seen_via=sources,
                     )
-            # Source-aware bookkeeping.
             if source == "heartbeat":
                 # _fetch_zone_wires yields heartbeat before seen, so
                 # this fires first and lets us tag downstream `seen`
                 # wires with the right "from" operator.
                 seed_self_spk[zone] = spk_hex
-            elif source == "seen":
-                from_spk = seed_self_spk.get(zone)
-                if from_spk and from_spk != spk_hex:
-                    edges[(from_spk, spk_hex)] = max(
-                        edges.get((from_spk, spk_hex), 0), int(record.ts)
-                    )
 
     # Enrich each node with geo + host info.
     enriched: List[AggregatedNode] = []
@@ -442,9 +471,14 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             )
         )
 
+    # Edges are published only between listed nodes: a seed can put
+    # any signed wire in its seen RRset, and an edge to a key with no
+    # live wire anywhere would advertise a node nobody can reach.
+    listed = {n.operator_spk_hex for n in enriched}
     seen_edges = [
         {"from_spk": a, "to_spk": b, "last_seen_ts": ts}
         for (a, b), ts in sorted(edges.items())
+        if a in listed and b in listed
     ]
     resolver_checks = _resolver_reachability(_RESOLVERS, valid_seed_zones)
 
@@ -819,6 +853,14 @@ def main(argv: Optional[List[str]] = None) -> int:
         "(default: ./public, created if missing).",
     )
     p.add_argument(
+        "--heartbeat-interval",
+        type=int,
+        default=DEFAULT_INTERVAL_SECONDS,
+        help="the mesh's heartbeat refresh interval in seconds; a node "
+        "counts as live while its heartbeat is at most three intervals "
+        f"old (default: {DEFAULT_INTERVAL_SECONDS}).",
+    )
+    p.add_argument(
         "--log-level",
         default="INFO",
         choices=("DEBUG", "INFO", "WARNING", "ERROR"),
@@ -840,7 +882,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     now = int(time.time())
-    result = aggregate(seeds, now=now) if seeds else AggregateResult(nodes=[])
+    result = (
+        aggregate(seeds, now=now, heartbeat_interval_seconds=args.heartbeat_interval)
+        if seeds
+        else AggregateResult(nodes=[])
+    )
     emit_json(result, args.out_dir / "feed.json", now=now)
     emit_html(result, args.out_dir / "index.html", now=now)
     log.info(

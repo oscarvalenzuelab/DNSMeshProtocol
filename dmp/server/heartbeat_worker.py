@@ -53,6 +53,23 @@ log = logging.getLogger(__name__)
 # Defaults — tuneable via env on DMPNode startup.
 DEFAULT_INTERVAL_SECONDS = 300  # 5 minutes
 DEFAULT_TTL_SECONDS = 86_400  # 24 hours
+# Readers treat a heartbeat as live while its ts is within this many of
+# the node's refresh intervals of now. A live node publishing on
+# schedule is at most one interval old at its own server, plus the
+# server's 60s answer TTL in a resolver cache; three intervals leave
+# room for a late or failed tick. The same number bounds how long a
+# node that stopped can still be taken as live.
+HEARTBEAT_FRESHNESS_INTERVALS = 3
+# A heartbeat dated further than this in the future is refused
+# (clock-skew allowance, the protocol default in parse_and_verify).
+HEARTBEAT_FUTURE_SKEW_SECONDS = 300
+
+
+def heartbeat_freshness_seconds(interval_seconds: int) -> int:
+    """How old a heartbeat may be and still count as live."""
+    return HEARTBEAT_FRESHNESS_INTERVALS * int(interval_seconds)
+
+
 DEFAULT_MAX_PEERS = 25
 # Cooldown applied to a peer that fails a single tick. Next tick we
 # skip it. Counter resets on successful contact.
@@ -482,13 +499,22 @@ class HeartbeatWorker:
     def _run(self) -> None:
         # First tick runs immediately so a fresh node publishes a
         # heartbeat without waiting `interval_seconds` for the first
-        # sweep.
+        # sweep. Later ticks start on a fixed schedule, so the time a
+        # tick takes does not push the next refresh out and the
+        # heartbeat never ages past one interval plus a late tick. A
+        # tick that overruns its slot is followed straight away.
+        interval = self._cfg.interval_seconds
+        next_at = time.monotonic()
         while not self._stop_event.is_set():
             try:
                 self.tick_once()
             except Exception:
                 log.exception("heartbeat tick raised; continuing")
-            self._stop_event.wait(self._cfg.interval_seconds)
+            next_at += interval
+            now_m = time.monotonic()
+            if next_at < now_m:
+                next_at = now_m
+            self._stop_event.wait(next_at - now_m)
 
     def tick_once(self, *, now: Optional[int] = None) -> int:
         """Run one tick synchronously. Returns the number of peer zones
@@ -906,6 +932,11 @@ class HeartbeatWorker:
         # seen RRset over the recursive-resolver UDP buffer. Drop at
         # the source so self never lands in the store.
         own_spk = self._crypto.get_signing_public_key_bytes()
+        # Same liveness rule the directory uses: live for three of OUR
+        # refresh intervals, so a peer on the same cadence read through
+        # a cache is not refused. A wire older than that, or dated more
+        # than the skew allowance in the future, is not ingested.
+        window = heartbeat_freshness_seconds(self._cfg.interval_seconds)
 
         accepted = 0
         for name in names:
@@ -925,11 +956,19 @@ class HeartbeatWorker:
                 # self before the store insert. A wire that fails
                 # verification here will also fail there; ``accept``
                 # returns None and we correctly don't count it.
-                rec = HeartbeatRecord.parse_and_verify(wire, now=now_i)
-                if rec is not None and bytes(rec.operator_spk) == own_spk:
+                rec = HeartbeatRecord.parse_and_verify(
+                    wire, now=now_i, ts_skew_seconds=window
+                )
+                if rec is None:
+                    continue
+                if rec.ts - now_i > HEARTBEAT_FUTURE_SKEW_SECONDS:
+                    continue
+                if bytes(rec.operator_spk) == own_spk:
                     continue
                 try:
-                    if self._store.accept(wire, remote_addr=zone, now=now_i):
+                    if self._store.accept(
+                        wire, remote_addr=zone, now=now_i, ts_skew_seconds=window
+                    ):
                         accepted += 1
                 except Exception:
                     log.exception("SeenStore.accept raised for wire from %s", name)
