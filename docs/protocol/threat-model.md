@@ -274,6 +274,34 @@ the squatter's record. Mitigations:
 - Pin contacts out-of-band before treating any delivered message as
   authenticated.
 
+### Public wall posts
+
+The public wall is a feed of short text posts. Each post is signed by
+the author's identity key. A node accepts a post only from the author's
+own node zone.
+
+What this does not give you:
+
+- **Posts are public and not encrypted.** Anyone can read them over
+  HTTP or DNS. Feeds are not private.
+- **Reading a wall over DNS tells your resolver which walls you read.**
+  The resolver sees every query name. Use the HTTP feed over TLS, or
+  a resolver you trust, if that matters.
+- **A node operator can hide a post but cannot delete it elsewhere.**
+  Block lists are per node. A blocked post stays on every other node
+  that holds it.
+- **An origin's hide spreads to peers, and so does an author's delete.**
+  Peers drop a post that its origin stops serving, as long as the origin
+  still serves other posts. An empty or unreadable index applies no such
+  rule, so the last remaining post on a peer stays until it ages out.
+  An origin operator who hides a post therefore removes it from peers
+  that follow the origin, and a failed read never removes anything.
+- **A signature proves the author's key, not the person.** A stolen
+  identity key can post as that author.
+- **Spam is limited, not prevented.** Each node sets a daily limit per
+  user, a length cap and a posting mode. Peers also cap how much one
+  zone can cost a node per cycle.
+
 ### Unreviewed cryptography
 
 DMP is **non-certified** software. The protocol has not been
