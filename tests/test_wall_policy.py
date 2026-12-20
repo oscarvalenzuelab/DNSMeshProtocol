@@ -130,3 +130,15 @@ def test_list_policy_with_no_posters_warns(caplog):
     with caplog.at_level(logging.WARNING):
         WallPolicy.from_env({"DMP_WALL_POSTING": "list"})
     assert "nobody can post" in caplog.text
+
+
+def test_max_chars_above_hard_ceiling_refused():
+    from dmp.core.wall import MAX_CHARS_HARD
+
+    assert WallPolicy.from_env({"DMP_WALL_MAX_CHARS": str(MAX_CHARS_HARD)})
+    with pytest.raises(ValueError) as e:
+        WallPolicy.from_env({"DMP_WALL_MAX_CHARS": str(MAX_CHARS_HARD + 1)})
+    assert "DMP_WALL_MAX_CHARS" in str(e.value)
+    assert str(MAX_CHARS_HARD) in str(e.value)
+    with pytest.raises(ValueError):
+        WallPolicy(max_chars=MAX_CHARS_HARD + 1)

@@ -41,7 +41,7 @@ import re
 import socketserver
 import threading
 import time
-from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Set, Tuple
 
 import dns.exception
 import dns.flags
@@ -933,6 +933,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         now = int(time.time())
         adds: List[Tuple[WallPost, str]] = []
         deletes: List[str] = []
+        deleted_ids: Set[str] = set()
         for op, owner, value, _ttl in ops:
             # Checked against the key itself, not only the authorizer
             # callable, so a permissive authorizer cannot open wall writes
@@ -946,6 +947,9 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 return response
             if op == "delete":
                 deletes.append(value)
+                gone = WallPost.parse_and_verify(value)
+                if gone is not None:
+                    deleted_ids.add(gone.post_id_hex)
                 continue
             post = WallPost.parse_and_verify(value)
             if (
@@ -965,6 +969,11 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 return response
             adds.append((post, value))
 
+        if any(post.post_id_hex in deleted_ids for post, _ in adds):
+            # A delete and an add of the same post in one packet have no
+            # well-defined result; refuse rather than guess the order.
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
         if adds and not policy.may_post(username):
             response.set_rcode(dns.rcode.REFUSED)
             return response

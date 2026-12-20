@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from dataclasses import dataclass
 from typing import List, Optional, Sequence, Set, Tuple
 
@@ -26,6 +27,8 @@ MAX_PEER_ORIGINS = 25
 # Largest set of TXT values one wall answer carries, so it fits a DNS
 # message.
 WALL_ANSWER_BYTE_BUDGET = 48000
+# Reads check the block list file for a change at most this often.
+_BLOCKLIST_CHECK_SECONDS = 1.0
 
 _SCHEMA_V3 = """
 CREATE TABLE IF NOT EXISTS posts (
@@ -100,6 +103,11 @@ class WallStore:
         self._blocked_ids: Set[str] = set()
         self._blocked_authors: Set[str] = set()
         self._blocked_zones: Set[str] = set()
+        self._blocked_posts: Set[Tuple[str, str, str]] = set()
+        # (mtime_ns, size) of the block list as last loaded; None if absent.
+        self._blocklist_stamp: Optional[Tuple[int, int]] = None
+        self._blocklist_checked = 0.0
+        self._blocklist_lock = threading.Lock()
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
@@ -133,52 +141,103 @@ class WallStore:
     # block list
     # ------------------------------------------------------------------
 
-    def _load_blocklist(self) -> None:
-        ids: Set[str] = set()
-        authors: Set[str] = set()
-        zones: Set[str] = set()
+    def _blocklist_file_stamp(self) -> Optional[Tuple[int, int]]:
         path = self._blocklist_path
-        if path and os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as fh:
-                    lines = fh.read().splitlines()
-            except (OSError, UnicodeDecodeError) as exc:
-                logger.warning(
-                    "wall block list %r unreadable (%s); keeping previous list",
-                    path,
-                    exc,
-                )
-                return
-            for line in lines:
-                entry = line.split("#", 1)[0].strip()
-                if not entry:
-                    continue
-                if entry.startswith("author:"):
-                    authors.add(entry[len("author:") :].strip().lower())
-                elif entry.startswith("zone:"):
-                    zone = _norm(entry[len("zone:") :])
-                    if zone:
-                        zones.add(zone)
-                else:
-                    ids.add(entry.lower())
-        self._blocked_ids = ids
-        self._blocked_authors = authors
-        self._blocked_zones = zones
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
+
+    def _load_blocklist(self) -> None:
+        """Read the block list file.
+
+        Entries: ``author:<user>@<zone>``, ``zone:<zone>``,
+        ``post:<user>@<zone>:<post_id>`` (that one row), or a bare
+        ``<post_id>`` (every row with that id, whoever wrote it).
+        """
+        with self._blocklist_lock:
+            self._blocklist_checked = time.monotonic()
+            stamp = self._blocklist_file_stamp()
+            ids: Set[str] = set()
+            authors: Set[str] = set()
+            zones: Set[str] = set()
+            posts: Set[Tuple[str, str, str]] = set()
+            path = self._blocklist_path
+            if path and os.path.exists(path):
+                try:
+                    with open(path, "r", encoding="utf-8") as fh:
+                        lines = fh.read().splitlines()
+                except (OSError, UnicodeDecodeError) as exc:
+                    logger.warning(
+                        "wall block list %r unreadable (%s); keeping previous list",
+                        path,
+                        exc,
+                    )
+                    self._blocklist_stamp = stamp
+                    return
+                for line in lines:
+                    entry = line.split("#", 1)[0].strip()
+                    if not entry:
+                        continue
+                    if entry.startswith("author:"):
+                        authors.add(entry[len("author:") :].strip().lower())
+                    elif entry.startswith("zone:"):
+                        zone = _norm(entry[len("zone:") :])
+                        if zone:
+                            zones.add(zone)
+                    elif entry.startswith("post:"):
+                        author, _, pid = entry[len("post:") :].rpartition(":")
+                        user, at, zone = author.strip().rpartition("@")
+                        pid = pid.strip().lower()
+                        if at and user and _norm(zone) and pid:
+                            posts.add((user.strip().lower(), _norm(zone), pid))
+                        else:
+                            logger.warning(
+                                "wall block list entry %r is not "
+                                "post:<user>@<zone>:<post_id>; ignored",
+                                entry,
+                            )
+                    else:
+                        ids.add(entry.lower())
+            self._blocked_ids = ids
+            self._blocked_authors = authors
+            self._blocked_zones = zones
+            self._blocked_posts = posts
+            self._blocklist_stamp = stamp
+
+    def _refresh_blocklist(self) -> None:
+        """Reload the block list if its file changed; checks the file at
+        most once per ``_BLOCKLIST_CHECK_SECONDS``."""
+        if not self._blocklist_path:
+            return
+        if time.monotonic() - self._blocklist_checked < _BLOCKLIST_CHECK_SECONDS:
+            return
+        self._blocklist_checked = time.monotonic()
+        if self._blocklist_file_stamp() != self._blocklist_stamp:
+            self._load_blocklist()
 
     def _blocked(self, post_id: str, author: str, zone: str, origin: str) -> bool:
+        user = author.rpartition("@")[0].lower()
         return (
             post_id in self._blocked_ids
             or author.lower() in self._blocked_authors
+            or (user, _norm(zone), post_id.lower()) in self._blocked_posts
             or _norm(zone) in self._blocked_zones
             or _norm(origin) in self._blocked_zones
         )
 
     def is_blocked(self, post: WallPost, origin: str = "") -> bool:
-        """True when the block list covers ``post`` (by id, author, its
-        zone, or the ``origin`` zone that served it)."""
+        """True when the block list covers ``post`` (by id, by its
+        qualified id, author, its zone, or the ``origin`` zone that
+        served it)."""
+        self._refresh_blocklist()
         return self._blocked(post.post_id_hex, post.author, post.zone, origin)
 
     def is_zone_blocked(self, zone: str) -> bool:
+        self._refresh_blocklist()
         return _norm(zone) in self._blocked_zones
 
     # ------------------------------------------------------------------
@@ -242,6 +301,9 @@ class WallStore:
                 raise ValueError("post author does not match the batch author")
         with self._lock:
             try:
+                # Take the write lock before reading, so a second
+                # connection to the same file cannot pass the same check.
+                self._conn.execute("BEGIN IMMEDIATE")
                 fresh: List[Tuple[WallPost, str]] = []
                 seen: Set[str] = set()
                 for post, wire in posts:
@@ -261,6 +323,7 @@ class WallStore:
                     (username, zone, int(now) - _LOG_WINDOW_SECONDS),
                 ).fetchone()[0]
                 if fresh and int(used) + len(fresh) > int(daily_limit):
+                    self._conn.rollback()
                     return False
                 for wire in deletes:
                     self._conn.execute(
@@ -297,13 +360,15 @@ class WallStore:
     ) -> int:
         """Store ``posts`` from ``origin_zone`` and apply the absence rule.
 
-        Absence rule: a remote row from this origin, dated at or after the
+        Absence rule: a remote row from this origin, dated after the
         oldest post in ``posts``, that is not among what the origin served
-        is treated as deleted by its author. ``present`` is the set of
+        is treated as deleted by its author. Rows tied with the oldest
+        timestamp are kept: they may have rolled off the origin's index. ``present`` is the set of
         ``(username, zone, post_id_hex)`` the origin served, including
         posts that could not be checked this time; when None, ``posts``
         stands for it. Only ``posts`` are inserted. ``apply_absence=False``
-        skips the rule (the read was incomplete).
+        skips the rule (the read was incomplete). The remote caps (see
+        ``sweep``) are applied in the same transaction.
         """
         added = 0
         with self._lock:
@@ -334,16 +399,40 @@ class WallStore:
                     oldest = min(int(p.ts) for p, _ in posts)
                     rows = self._conn.execute(
                         "SELECT rowid, username, zone, post_id FROM posts "
-                        "WHERE local = 0 AND origin = ? AND ts >= ?",
+                        "WHERE local = 0 AND origin = ? AND ts > ?",
                         (origin_zone, oldest),
                     ).fetchall()
                     gone = [(r[0],) for r in rows if (r[1], r[2], r[3]) not in keep]
                     self._conn.executemany("DELETE FROM posts WHERE rowid = ?", gone)
+                self._cap_remote()
                 self._conn.commit()
             except BaseException:
                 self._conn.rollback()
                 raise
         return added
+
+    def _cap_remote(self) -> int:
+        """Cap remote rows at feed_size per origin, then feed_size *
+        MAX_PEER_ORIGINS overall, newest kept. Local rows are never
+        counted or removed. Caller holds the lock and commits."""
+        cur = self._conn.execute(
+            """DELETE FROM posts WHERE local = 0 AND rowid IN (
+                   SELECT rowid FROM (
+                       SELECT rowid, ROW_NUMBER() OVER (
+                           PARTITION BY origin
+                           ORDER BY ts DESC, post_id DESC) AS rn
+                       FROM posts WHERE local = 0)
+                   WHERE rn > ?)""",
+            (self._feed_size,),
+        )
+        removed = cur.rowcount
+        cur = self._conn.execute(
+            """DELETE FROM posts WHERE local = 0 AND rowid NOT IN (
+                   SELECT rowid FROM posts WHERE local = 0
+                   ORDER BY ts DESC, post_id DESC LIMIT ?)""",
+            (self._feed_size * MAX_PEER_ORIGINS,),
+        )
+        return removed + cur.rowcount
 
     def sweep(self, now: int) -> int:
         """Reload the block list and apply retention.
@@ -374,24 +463,7 @@ class WallStore:
                 ]
                 self._conn.executemany("DELETE FROM posts WHERE rowid = ?", blocked)
                 removed += len(blocked)
-                cur = self._conn.execute(
-                    """DELETE FROM posts WHERE local = 0 AND rowid IN (
-                           SELECT rowid FROM (
-                               SELECT rowid, ROW_NUMBER() OVER (
-                                   PARTITION BY origin
-                                   ORDER BY ts DESC, post_id DESC) AS rn
-                               FROM posts WHERE local = 0)
-                           WHERE rn > ?)""",
-                    (self._feed_size,),
-                )
-                removed += cur.rowcount
-                cur = self._conn.execute(
-                    """DELETE FROM posts WHERE local = 0 AND rowid NOT IN (
-                           SELECT rowid FROM posts WHERE local = 0
-                           ORDER BY ts DESC, post_id DESC LIMIT ?)""",
-                    (self._feed_size * MAX_PEER_ORIGINS,),
-                )
-                removed += cur.rowcount
+                removed += self._cap_remote()
                 self._conn.execute(
                     "DELETE FROM post_log WHERE ts < ?",
                     (int(now) - _LOG_WINDOW_SECONDS,),
@@ -416,6 +488,7 @@ class WallStore:
         return int(row[0])
 
     def _rows(self, where: str, args: tuple) -> List[WallRow]:
+        self._refresh_blocklist()
         with self._lock:
             cur = self._conn.execute(
                 "SELECT post_id, username, zone, origin, ts, text, wire, local "

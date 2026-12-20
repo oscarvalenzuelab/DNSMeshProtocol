@@ -499,3 +499,144 @@ def test_blocked_local_post_is_hidden_not_deleted(make, tmp_path):
     assert [r.post_id for r in s.list_feed(NOW)] == [p.post_id_hex]
     assert s.local_wires_for("alice", "example.com", NOW) == [w]
     assert s.index_wires("example.com", NOW) == [w]
+
+
+def test_ingest_enforces_per_origin_cap(make):
+    s = make(feed_size=2)
+    batch = [
+        _mk(i, NOW - 100 + i, username="bob", zone="peer.test") for i in range(1, 6)
+    ]
+    s.ingest_remote("peer.test", batch, NOW)
+    kept = s._conn.execute("SELECT post_id FROM posts ORDER BY ts DESC").fetchall()
+    assert [k[0] for k in kept] == [batch[4][0].post_id_hex, batch[3][0].post_id_hex]
+
+
+def test_ingest_enforces_overall_cap_and_spares_local(make):
+    s = make(feed_size=2)
+    local = [_mk(200 + i, NOW - 900 - i) for i in range(5)]
+    for p, w in local:
+        s.add_local(p, w, NOW)
+    n = 0
+    for o in range(30):
+        zone = f"z{o}.test"
+        batch = []
+        for _ in range(3):
+            n += 1
+            batch.append(_mk(n % 200, NOW - n, username=f"u{n}", zone=zone))
+        s.ingest_remote(zone, batch, NOW)
+    remote = s._conn.execute("SELECT COUNT(*) FROM posts WHERE local = 0").fetchone()[0]
+    assert remote == 2 * 25
+    assert len(s.local_wires_for("alice", "example.com", NOW)) == 5
+
+
+def test_qualified_block_entry_hides_only_that_row(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    mine, wm = _mk(7, NOW - 5)
+    theirs, wt = _mk(7, NOW - 4, username="mallory", zone="peer.test")
+    assert mine.post_id_hex == theirs.post_id_hex
+    bl.write_text(f"post:Mallory@Peer.Test.:{theirs.post_id_hex.upper()}\n")
+    s = make(blocklist_path=str(bl))
+    s.add_local(mine, wm, NOW)
+    s.ingest_remote("peer.test", [(theirs, wt)], NOW)
+    assert [r.author for r in s.list_feed(NOW)] == ["alice@example.com"]
+    assert s.is_blocked(theirs, origin="peer.test")
+    assert not s.is_blocked(mine)
+
+
+def test_bare_block_id_still_hides_every_row_with_it(make, tmp_path):
+    bl = tmp_path / "block.txt"
+    mine, wm = _mk(7, NOW - 5)
+    theirs, wt = _mk(7, NOW - 4, username="mallory", zone="peer.test")
+    bl.write_text(f"{theirs.post_id_hex}\n")
+    s = make(blocklist_path=str(bl))
+    s.add_local(mine, wm, NOW)
+    s.ingest_remote("peer.test", [(theirs, wt)], NOW)
+    assert s.list_feed(NOW) == []
+
+
+class _PausingConn:
+    """Forwards to a sqlite connection; on the first quota read, runs
+    ``on_count`` before returning, to interleave a second writer."""
+
+    def __init__(self, conn, on_count):
+        self._conn = conn
+        self._on_count = on_count
+
+    def execute(self, sql, *args):
+        out = self._conn.execute(sql, *args)
+        if "COUNT(*) FROM post_log" in sql and self._on_count is not None:
+            hook, self._on_count = self._on_count, None
+            hook()
+        return out
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
+def test_add_local_batch_limit_holds_across_two_stores(make):
+    a = make()
+    b = make()
+    pa, wa = _mk(1, NOW - 5)
+    pb, wb = _mk(2, NOW - 4)
+    results = {}
+
+    def other():
+        results["b"] = b.add_local_batch(
+            "alice", "example.com", [(pb, wb)], NOW, daily_limit=1
+        )
+
+    t = threading.Thread(target=other)
+
+    def interleave():
+        t.start()
+        # Give the second store time to commit if nothing stops it.
+        t.join(timeout=1.0)
+
+    real = a._conn
+    a._conn = _PausingConn(real, interleave)
+    try:
+        results["a"] = a.add_local_batch(
+            "alice", "example.com", [(pa, wa)], NOW, daily_limit=1
+        )
+    finally:
+        a._conn = real
+    t.join(timeout=10)
+    assert sorted(results.values()) == [False, True]
+    assert a.count_local_since("alice", "example.com", NOW - 86400) == 1
+    assert len(a.list_feed(NOW)) == 1
+
+
+def test_blocklist_change_applies_at_read_time(make, tmp_path, monkeypatch):
+    import os
+
+    from dmp.server import wall_store as ws
+
+    monkeypatch.setattr(ws, "_BLOCKLIST_CHECK_SECONDS", 0.0, raising=False)
+    bl = tmp_path / "block.txt"
+    bl.write_text("")
+    s = make(blocklist_path=str(bl))
+    p, w = _mk(1, NOW - 5)
+    s.add_local(p, w, NOW)
+    assert len(s.list_feed(NOW)) == 1
+    bl.write_text(f"{p.post_id_hex}\n")
+    st = os.stat(bl)
+    os.utime(bl, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+    # No sweep: the read notices the file changed.
+    assert s.list_feed(NOW) == []
+    assert s.is_blocked(p)
+    bl.unlink()
+    assert len(s.list_feed(NOW)) == 1
+
+
+def test_absence_rule_keeps_rows_tied_at_oldest_ts(make):
+    s = make()
+    a, wa = _mk(1, NOW - 100, username="bob", zone="peer.test")
+    b, wb = _mk(2, NOW - 100, username="bob", zone="peer.test")
+    c, wc = _mk(3, NOW - 50, username="bob", zone="peer.test")
+    d, wd = _mk(4, NOW - 50, username="bob", zone="peer.test")
+    s.ingest_remote("peer.test", [(a, wa), (b, wb), (c, wc), (d, wd)], NOW)
+    # a rolled off the origin's index; it shares the oldest served ts.
+    # c was deleted; it is newer than the oldest served ts.
+    s.ingest_remote("peer.test", [(b, wb), (d, wd)], NOW)
+    ids = {r.post_id for r in s.list_feed(NOW)}
+    assert ids == {a.post_id_hex, b.post_id_hex, d.post_id_hex}

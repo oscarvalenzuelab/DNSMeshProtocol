@@ -444,3 +444,49 @@ def test_remote_empty_username_dropped(store, reader):
     reader.records[wall_index_name(PEER)] = [wire]
     _worker(store, reader, [PEER]).tick_once(NOW)
     assert _stored(store) == 0
+
+
+def test_rotated_key_rejects_old_key_posts_after_cache_window(store, reader):
+    _publish_identity(reader, ALICE)
+    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    reader.records[wall_index_name(PEER)] = [_post(ALICE, text="before")]
+    w.tick_once(NOW)
+    _publish_identity(reader, ALICE2)
+    # A peer serves a new post signed with alice's revoked key. The cached
+    # key is older than one interval, so the current record is read.
+    reader.records[wall_index_name(PEER)] = [_post(ALICE, text="forged")]
+    w.tick_once(NOW + 400)
+    assert sorted(r.text for r in store.list_feed(NOW + 400)) == ["before"]
+
+
+@pytest.mark.parametrize("old_first", [True, False])
+def test_rotation_check_is_independent_of_record_order(store, reader, old_first):
+    _publish_identity(reader, ALICE)
+    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    before = _post(ALICE, ts=NOW - 600, text="before")
+    reader.records[wall_index_name(PEER)] = [before]
+    w.tick_once(NOW)
+    _publish_identity(reader, ALICE2)
+    old = _post(ALICE, text="old key")
+    new = _post(ALICE2, text="new key")
+    reader.records[wall_index_name(PEER)] = [before] + (
+        [old, new] if old_first else [new, old]
+    )
+    # Within the cache window, but one post does not match the cached key:
+    # the author is looked up once and every post is checked against that.
+    w.tick_once(NOW + 10)
+    texts = sorted(r.text for r in store.list_feed(NOW + 10))
+    assert texts == ["before", "new key"]
+    assert reader.calls.count(identity_domain("alice", PEER)) == 2
+
+
+def test_failed_lookup_after_rotation_accepts_nothing_keeps_stored(store, reader):
+    _publish_identity(reader, ALICE)
+    w = _worker(store, reader, [PEER], identity_cache_seconds=3600)
+    before = _post(ALICE, text="before")
+    reader.records[wall_index_name(PEER)] = [before]
+    w.tick_once(NOW)
+    reader.fail.add(identity_domain("alice", PEER))
+    reader.records[wall_index_name(PEER)] = [before, _post(ALICE, text="later")]
+    w.tick_once(NOW + 400)
+    assert [r.text for r in store.list_feed(NOW + 400)] == ["before"]

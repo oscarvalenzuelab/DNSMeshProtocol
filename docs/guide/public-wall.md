@@ -27,8 +27,12 @@ or apex records are set (`DMP_DNS_APEX_A` and the other
 
 Posting needs a served zone and DNS UPDATE enabled
 (`DMP_DNS_UPDATE_ENABLED=1`). With no served zone every wall UPDATE is
-refused, and `/v1/wall/policy` reports `allowed: false`. That route
-reflects the zone only. It does not check whether UPDATE is enabled.
+refused. In that case `/v1/wall/policy?user=<name>` reports
+`allowed: false` and `remaining: 0` for a name that fits the wall's
+name rule (below). Without a `user`, or with a name outside that rule,
+the route reports `allowed: null` and `remaining: null`, zone or not.
+The route reflects the zone only. It does not check whether UPDATE is
+enabled.
 
 A post is signed by the author's identity key. The node accepts it only
 from the author's own node zone, and only through a TSIG key whose scope
@@ -64,15 +68,19 @@ Set these as environment variables and restart the node.
 |---|---|---|
 | `DMP_WALL_POSTING` | `everyone` | Who may post: `everyone`, `list` or `nobody`. |
 | `DMP_WALL_POSTERS` | empty | Comma-separated usernames. Used only when posting is `list`. |
-| `DMP_WALL_MAX_CHARS` | `280` | Longest post text, at least 1. |
+| `DMP_WALL_MAX_CHARS` | `280` | Longest post text, from 1 to 1000. Peers drop posts longer than 1000 characters, so a higher value is refused. |
 | `DMP_WALL_DAILY_LIMIT` | `20` | Posts per user per 24 hours, counted by the time the node received them. `0` stops all new posts. |
 | `DMP_WALL_MAX_AGE_SECONDS` | `2592000` (30 days) | How long a post is kept and shown. |
 | `DMP_WALL_FEED_SIZE` | `50` | How many posts the feed shows, and how many posts the node keeps from each peer zone. |
 | `DMP_WALL_DB_PATH` | next to the record database, with `_wall` added to the name (`dmp.db` becomes `dmp_wall.db`) | The wall's own sqlite file. |
 | `DMP_WALL_BLOCKLIST_PATH` | unset | Path to a block list file. |
 
-A bad value stops the node at start with a message that names the
-variable.
+A bad value (not a number, below the minimum, above 1000 for
+`DMP_WALL_MAX_CHARS`, or an unknown posting mode) stops the node at
+start with a message that names the variable. Two settings that close
+the wall are not refused: `DMP_WALL_POSTING=list` with an empty
+`DMP_WALL_POSTERS` starts the node and logs a warning, and
+`DMP_WALL_DAILY_LIMIT=0` starts it without one.
 
 ### How long posts are kept
 
@@ -86,7 +94,9 @@ shows the newest `DMP_WALL_FEED_SIZE` posts of both kinds.
 ## Upgrading
 
 After an upgrade to a version with the wall, posting is on for every
-registered user, because `DMP_WALL_POSTING` defaults to `everyone`. To
+registered user whose name fits the wall's name rule, because
+`DMP_WALL_POSTING` defaults to `everyone`. Registered names outside that
+rule (for example one with `+`) cannot post, whatever the setting. To
 keep the wall closed, set this before you restart:
 
 ```
@@ -109,8 +119,9 @@ holds, still copies posts from other nodes, and still shows the page
 and feed.
 
 `list` with an empty `DMP_WALL_POSTERS` behaves the same way, and so
-does a daily limit of `0`: new posts stop, deletes still work. The node
-logs a warning at start.
+does a daily limit of `0`: new posts stop, deletes still work. For the
+empty list the node logs a warning at start; for a daily limit of `0`
+it logs nothing.
 
 ## The block list
 
@@ -118,7 +129,10 @@ The file has one entry per line. Blank lines are ignored. Anything
 after `#` is a comment.
 
 ```
-# a single post, by its 32-character hex id
+# one post, by its author and 32-character hex id (recommended)
+post:mallory@peer.example.net:00112233445566778899aabbccddeeff
+
+# every post with this id, whoever wrote it
 00112233445566778899aabbccddeeff
 
 # every post by one author
@@ -128,11 +142,18 @@ author:mallory@mesh.example.com
 zone:spam.example.net
 ```
 
-The node reads the file at start and again on each wall worker tick
-(every 300 seconds, fixed). A change takes effect within about five
-minutes, with no restart. If the file exists but cannot be read, the
-node keeps the list it had. If the file is missing, the list is cleared
-and everything is unblocked at the next tick.
+A post id is chosen by its author, so two authors can use the same id.
+A bare id blocks every post with that id, including a post made on this
+node that a peer copied the id of. For posts copied from peers, use the
+`post:<username>@<zone>:<id>` form, which blocks only that author's
+post.
+
+The node reads the file at start, on each wall worker tick, and whenever
+it serves the feed, the page or a DNS answer and the file's modification
+time or size has changed (checked at most once a second). A change takes
+effect within seconds, with no restart. If the file exists but cannot be
+read, the node keeps the list it had. If the file is removed, the list
+is cleared and everything is unblocked.
 
 A `zone:` entry covers posts whose author is in that zone, and posts
 copied from that zone. This node stops reading the zone's wall.
@@ -149,8 +170,8 @@ anyone else's node. There is one way a block reaches other nodes:
 blocking a post made on this node removes it from this node's DNS
 index. Peers that copy this node then drop it, under the same
 conditions as an author's delete (see below): only if this node still
-serves other posts and the blocked post is dated at or after the oldest
-one it still serves.
+serves other posts and the blocked post is dated after the oldest one
+it still serves.
 
 ## Where to read it
 
@@ -162,8 +183,9 @@ one it still serves.
 | TXT `_dnsmesh-wall.<zone>` | The signed posts, as DNS records. |
 
 The HTTP routes return 429 when a client sends too many requests. They
-return 404 only if the HTTP API was built without a wall store, which
-the node never does.
+return 404 when the HTTP API has no wall store or no wall policy. A node
+started as usual always has both, so it does not return 404 for these
+routes.
 
 ## Deleting a post
 
@@ -171,12 +193,13 @@ An author deletes their own post with a DNS UPDATE. Peers drop it only
 under these conditions:
 
 - The origin still serves other posts.
-- The deleted post is dated at or after the oldest post the origin still
+- The deleted post is dated after the oldest post the origin still
   serves.
 
 Older posts stay on peers until they age out. So do posts that roll off
-the origin's index. An empty or unreadable index applies no rule, so the
+the origin's index, and posts dated in the same second as the oldest
+post the origin still serves. An empty or unreadable index applies no rule, so the
 last post left on a peer stays too.
 
 To remove a post from your own node, add it to the block list. It
-leaves the feed within about five minutes.
+leaves the feed within seconds.

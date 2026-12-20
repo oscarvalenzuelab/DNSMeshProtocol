@@ -668,3 +668,63 @@ def test_post_with_bidi_username_refused(record_store, keystore, wall_store):
         server.stop()
     assert rc == dns.rcode.REFUSED
     assert wall_store.list_feed(int(time.time())) == []
+
+
+@pytest.mark.parametrize("delete_first", [True, False])
+def test_delete_and_add_of_same_post_refused(
+    record_store, keystore, wall_store, delete_first
+):
+    key = _key(keystore, "alice", ALICE)
+    wire = _wire(ALICE)
+    server = _start(record_store, keystore, wall_store=wall_store)
+    try:
+        assert _send(server, _update(key, adds=[(ALICE_WALL, wire)])) == (
+            dns.rcode.NOERROR
+        )
+        upd = dns.update.UpdateMessage(ZONE)
+        if delete_first:
+            upd.delete(_abs(ALICE_WALL), _txt(wire))
+            upd.add(_abs(ALICE_WALL), 300, _txt(wire))
+        else:
+            upd.add(_abs(ALICE_WALL), 300, _txt(wire))
+            upd.delete(_abs(ALICE_WALL), _txt(wire))
+        kname = dns.name.from_text(key.name)
+        upd.use_tsig(
+            {kname: dns.tsig.Key(kname, key.secret, key.algorithm)}, keyname=kname
+        )
+        rc = _send(server, upd)
+    finally:
+        server.stop()
+    assert rc == dns.rcode.REFUSED
+    assert [r.wire for r in wall_store.list_feed(int(time.time()))] == [wire]
+
+
+def test_delete_and_add_of_same_post_id_with_new_text_refused(
+    record_store, keystore, wall_store
+):
+    key = _key(keystore, "alice", ALICE)
+    old = _wire(ALICE, text="first")
+    pid = WallPost.parse_and_verify(old).post_id
+    edited = WallPost(
+        post_id=pid,
+        ts=int(time.time()) - 5,
+        username="alice",
+        zone=ZONE,
+        ed25519_spk=ALICE.get_signing_public_key_bytes(),
+        text="edited",
+    ).sign(ALICE)
+    server = _start(record_store, keystore, wall_store=wall_store)
+    try:
+        assert _send(server, _update(key, adds=[(ALICE_WALL, old)])) == (
+            dns.rcode.NOERROR
+        )
+        rc = _send(
+            server,
+            _update(
+                key, adds=[(ALICE_WALL, edited)], delete_values=[(ALICE_WALL, old)]
+            ),
+        )
+    finally:
+        server.stop()
+    assert rc == dns.rcode.REFUSED
+    assert [r.wire for r in wall_store.list_feed(int(time.time()))] == [old]

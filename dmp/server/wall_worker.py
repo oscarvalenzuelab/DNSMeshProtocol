@@ -13,7 +13,12 @@ Every peer is untrusted. A post from zone Z is stored only when:
   - its text passes ``text_problem`` at the wire ceiling;
   - its key equals the key in the author's identity record, read from
     ``identity_domain(username, Z)`` and signed by that same key, with a
-    matching username.
+    matching username. Each author is resolved once per tick, before any
+    of their posts is accepted, and every post of theirs is checked
+    against that one answer, whatever order the peer served them in. A
+    cached key is used without a lookup only when it is younger than one
+    interval (at most ``IDENTITY_FRESH_SECONDS``) and every post matches
+    it, so a rotated key stops authenticating within one interval.
 
 Each zone is handled on its own: an exception for one zone is logged and
 the tick moves to the next. The store's absence rule makes an author's
@@ -51,6 +56,8 @@ MAX_POSTS_PER_ZONE = 200
 # naming many authors whose identity names never answer would otherwise
 # hold the single worker thread for a resolver timeout per author.
 MAX_IDENTITY_LOOKUPS_PER_ZONE = 20
+# Longest a cached identity key is trusted without a fresh lookup.
+IDENTITY_FRESH_SECONDS = 300
 
 
 def _norm_zone(zone: str) -> str:
@@ -74,9 +81,12 @@ class WallWorker:
         self._own_zone = _norm_zone(own_zone)
         self._interval = max(1, int(interval_seconds))
         self._identity_ttl = max(0, int(identity_cache_seconds))
-        # (username, zone) -> (ed25519_spk or None, expires_at). A key is
-        # kept for identity_cache_seconds; a failed lookup (None) for one
-        # interval, so it is retried on a later tick, not within this one.
+        # (username, zone) -> (ed25519_spk or None, looked_up_at). An entry
+        # is trusted for the fresh window below; a failed lookup (None)
+        # blocks retries for that window, then is looked up again.
+        self._identity_fresh = min(
+            self._identity_ttl, self._interval, IDENTITY_FRESH_SECONDS
+        )
         self._identity_cache: Dict[Tuple[str, str], Tuple[Optional[bytes], int]] = {}
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -166,10 +176,10 @@ class WallWorker:
             # Absent or unreachable: leave what we hold alone.
             return 0
         truncated = len(values) > MAX_POSTS_PER_ZONE
-        budget = [MAX_IDENTITY_LOOKUPS_PER_ZONE]
-        checked: Dict[Tuple[str, str], Optional[bytes]] = {}
         present: Set[Tuple[str, str, str]] = set()
-        kept: List[Tuple[WallPost, str]] = []
+        # Candidates per author, in first-seen order; the identity check
+        # runs after the whole read, so record order cannot matter.
+        by_author: Dict[str, List[Tuple[WallPost, str]]] = {}
         for wire in values[:MAX_POSTS_PER_ZONE]:
             if self._stop_event.is_set():
                 # Shutting down: drop this zone's partial read entirely.
@@ -192,9 +202,20 @@ class WallWorker:
                 continue
             if text_problem(post.text, MAX_CHARS_HARD) is not None:
                 continue
-            if not self._author_key_matches(post, zone, now, budget, checked):
+            by_author.setdefault(post.username, []).append((post, wire))
+        budget = [MAX_IDENTITY_LOOKUPS_PER_ZONE]
+        kept: List[Tuple[WallPost, str]] = []
+        for username, candidates in by_author.items():
+            if self._stop_event.is_set():
+                return 0
+            spk = self._current_spk(
+                username, zone, {p.ed25519_spk for p, _ in candidates}, now, budget
+            )
+            if spk is None:
+                # Unknown this tick: accept nothing new. The posts stay in
+                # ``present``, so nothing stored is removed either.
                 continue
-            kept.append((post, wire))
+            kept.extend((p, w) for p, w in candidates if p.ed25519_spk == spk)
         if not kept:
             return 0
         return self._store.ingest_remote(
@@ -205,44 +226,39 @@ class WallWorker:
     # identity
     # ------------------------------------------------------------------
 
-    def _author_key_matches(
+    def _current_spk(
         self,
-        post: WallPost,
+        username: str,
         zone: str,
+        keys: Set[bytes],
         now: int,
         budget: List[int],
-        checked: Dict[Tuple[str, str], Optional[bytes]],
-    ) -> bool:
-        """True when ``post``'s key is its author's identity key.
+    ) -> Optional[bytes]:
+        """The author's current identity key, or None when unknown.
 
-        Uses the cache when it can. A cached key that does not match gets
-        one fresh lookup per tick, so a key rotation is picked up without
-        waiting out the cache. Lookups beyond ``budget`` are not made and
-        the post is skipped this tick.
+        A cache entry younger than the fresh window answers without a
+        lookup only when every key in ``keys`` equals it; a fresh failed
+        lookup answers None. Otherwise one lookup is made, within
+        ``budget``.
         """
-        key = (post.username, zone)
-        spk_in = post.ed25519_spk
+        key = (username, zone)
         hit = self._identity_cache.get(key)
-        live = hit if hit is not None and hit[1] > now else None
-        if live is not None and live[0] is not None and live[0] == spk_in:
-            return True
-        if key in checked:
-            # Already looked up this tick; reuse that answer.
-            return checked[key] is not None and checked[key] == spk_in
-        if live is not None and live[0] is None:
-            return False
+        fresh = (
+            hit
+            if hit is not None and 0 <= now - hit[1] < self._identity_fresh
+            else None
+        )
+        if fresh is not None:
+            if fresh[0] is None:
+                return None
+            if keys == {fresh[0]}:
+                return fresh[0]
         if budget[0] <= 0:
-            return False
+            return None
         budget[0] -= 1
-        spk = self._lookup_spk(post.username, zone)
-        checked[key] = spk
-        if spk is not None:
-            self._identity_cache[key] = (spk, now + self._identity_ttl)
-        elif live is None:
-            # Negative entry only when there is no live key to keep: a
-            # failed re-check must not evict a key that still works.
-            self._identity_cache[key] = (None, now + self._interval)
-        return spk is not None and spk == spk_in
+        spk = self._lookup_spk(username, zone)
+        self._identity_cache[key] = (spk, now)
+        return spk
 
     def _lookup_spk(self, username: str, zone: str) -> Optional[bytes]:
         """Key from the newest verifying identity record for ``username``."""
@@ -266,6 +282,10 @@ class WallWorker:
         return bytes(best.ed25519_spk) if best is not None else None
 
     def _prune_identity_cache(self, now: int) -> None:
-        stale = [k for k, (_, exp) in self._identity_cache.items() if exp <= now]
+        stale = [
+            k
+            for k, (_, at) in self._identity_cache.items()
+            if not 0 <= now - at < self._identity_fresh
+        ]
         for k in stale:
             del self._identity_cache[k]

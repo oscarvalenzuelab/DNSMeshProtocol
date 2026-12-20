@@ -304,13 +304,22 @@ What this does not give you:
   zone.
 - **An origin's hide or an author's delete reaches peers only in part.**
   A peer drops a post the origin stops serving only if the origin still
-  serves other posts and the post is dated at or after the oldest one
-  the origin still serves. Older posts, and posts that roll off the
-  origin's index, stay on peers until they age out. An empty or
+  serves other posts and the post is dated after the oldest one the
+  origin still serves. Older posts, posts that roll off the origin's
+  index, and posts dated in the same second as the oldest one served,
+  stay on peers until they age out. An empty or
   unreadable index applies no such rule, so the last remaining post on a
   peer stays too. A failed read never removes anything.
-- **A signature proves the author's key, not the person.** A stolen
-  identity key can post as that author.
+- **A signature proves the author's key, not the person.** Publishing
+  on the author's own node needs two things: the author's identity
+  signing key, and an active TSIG key scoped to the author's wall name.
+  Someone who has only the signing key can sign posts as that author,
+  but cannot submit them to the author's node. Peers accept such a
+  forged post only if it is served from the author's own zone, so it
+  reaches other nodes only if whoever serves that zone publishes it.
+  A peer trusts a cached identity key for at most one fetch interval
+  (300 seconds), so after the author rotates that key, posts signed
+  with the old one stop being accepted within that time.
 - **Spam is limited, not prevented.** Each node sets a daily limit per
   user, a length cap and a posting mode. Peers also cap how much one
   zone can cost a node per cycle.
