@@ -105,6 +105,7 @@ from dmp.server.http_api import (
 from dmp.server.logging_config import configure_logging
 from dmp.server.metrics import REGISTRY
 from dmp.server.rate_limit import RateLimit
+from dmp.server.wall_policy import WallPolicy
 from dmp.storage.sqlite_store import SqliteMailboxStore
 
 log = logging.getLogger(__name__)
@@ -129,6 +130,14 @@ def _default_heartbeat_db_path(record_db_path: str) -> str:
 
     p = _Path(record_db_path)
     return str(p.with_name(p.stem + "_heartbeats" + p.suffix))
+
+
+def _default_wall_db_path(record_db_path: str) -> str:
+    """``dmp.db`` -> ``dmp_wall.db`` alongside the record DB."""
+    from pathlib import Path as _Path
+
+    p = _Path(record_db_path)
+    return str(p.with_name(p.stem + "_wall" + p.suffix))
 
 
 def _build_heartbeat_dns_reader():
@@ -808,6 +817,11 @@ class DMPNodeConfig:
     # so logs stay readable in docker-compose deployments where node
     # names are container DNS names.
     sync_peers: List[str] = field(default_factory=list)
+    # Public wall: posting policy, its own sqlite file (beside the record
+    # DB by default) and an optional operator block list.
+    wall_policy: WallPolicy = field(default_factory=WallPolicy)
+    wall_db_path: str = "/var/lib/dmp/dmp_wall.db"
+    wall_blocklist_path: Optional[str] = None
 
     @classmethod
     def from_env(cls) -> "DMPNodeConfig":
@@ -918,6 +932,10 @@ class DMPNodeConfig:
             sync_peers=sync_peers,
             cluster_base_domain=cluster_base_domain,
             sync_self_endpoint=sync_self_endpoint,
+            wall_policy=WallPolicy.from_env(os.environ),
+            wall_db_path=os.environ.get("DMP_WALL_DB_PATH", "").strip()
+            or _default_wall_db_path(os.environ.get("DMP_DB_PATH", cls.db_path)),
+            wall_blocklist_path=os.environ.get("DMP_WALL_BLOCKLIST_PATH") or None,
         )
 
 
