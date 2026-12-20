@@ -37,10 +37,11 @@ recognize land as NOTAUTH (TSIG verification failure path).
 from __future__ import annotations
 
 import logging
+import re
 import socketserver
 import threading
 import time
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Callable, List, Optional, Sequence, Set, Tuple
 
 import dns.exception
 import dns.flags
@@ -59,9 +60,20 @@ import dns.rdtypes.IN.AAAA
 import dns.rrset
 import dns.tsig
 
+from dmp.core.wall import (
+    USERNAME_RE,
+    WallPost,
+    text_problem,
+    wall_index_name,
+    wall_rrset_name,
+)
 from dmp.network.base import DNSRecordReader, DNSRecordWriter
 from dmp.server.metrics import REGISTRY
 from dmp.server.rate_limit import RateLimit, TokenBucketLimiter
+from dmp.server.wall_policy import WallPolicy
+
+if TYPE_CHECKING:
+    from dmp.server.wall_store import WallStore
 
 log = logging.getLogger(__name__)
 
@@ -79,6 +91,11 @@ DEFAULT_CLAIM_MAX_TTL = 86_400
 DEFAULT_UPDATE_MAX_TTL = 86_400 * 7
 DEFAULT_UPDATE_MAX_VALUE_BYTES = 16_384
 DEFAULT_UPDATE_MAX_VALUES_PER_NAME = 256
+# Served TTL for wall names, and how far ahead of our clock a post's
+# timestamp may be.
+DEFAULT_WALL_TTL = 300
+WALL_CLOCK_SKEW_SECONDS = 300
+_WALL_OWNER_RE = re.compile(r"wall\.id-[0-9a-f]{16}")
 
 
 def _split_for_txt_strings(value: str, max_len: int = MAX_TXT_STRING) -> list[bytes]:
@@ -103,6 +120,15 @@ def _normalize_zone(zone: str) -> str:
     """Lowercase, strip trailing dots — matches the way owner names land
     after ``dns.name.Name.to_text(omit_final_dot=True)``."""
     return (zone or "").strip().rstrip(".").lower()
+
+
+def is_wall_owner(owner: str, zone: str) -> bool:
+    """True iff ``owner`` is ``wall.id-<16 hex>.<zone>`` (case-insensitive)."""
+    o = _normalize_zone(owner)
+    z = _normalize_zone(zone)
+    if not z or not o.endswith("." + z):
+        return False
+    return _WALL_OWNER_RE.fullmatch(o[: -len(z) - 1]) is not None
 
 
 def _name_under_zone(name: str, zone: str) -> bool:
@@ -316,6 +342,33 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         if soa is not None:
             response.authority.append(soa)
 
+    def _wall_txt_values(self, qname: str) -> Optional[List[str]]:
+        """TXT values for a wall name, or None when ``qname`` is not one.
+
+        ``_dnsmesh-wall.<zone>`` is the index of this node's recent local
+        posts; ``wall.id-<hash>.<zone>`` is one local author's posts.
+        """
+        store = getattr(self.server, "wall_store", None)
+        if store is None:
+            return None
+        zones = list(getattr(self.server, "allowed_zones", None) or ())
+        apex_zone = getattr(self.server, "apex_zone", None)
+        if apex_zone:
+            zones.append(apex_zone)
+        now = int(time.time())
+        for zone in zones:
+            zone_n = _normalize_zone(zone)
+            if not zone_n:
+                continue
+            if qname == wall_index_name(zone_n):
+                return store.index_wires(zone_n, now)
+            if is_wall_owner(qname, zone_n):
+                username = store.local_author_for_owner(qname, zone_n)
+                if username is None:
+                    return []
+                return store.local_wires_for(username, zone_n, now)
+        return None
+
     def _build_response(self, query: dns.message.Message) -> dns.message.Message:
         reader: DNSRecordReader = self.server.reader
         response = dns.message.make_response(query)
@@ -436,7 +489,13 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             self._attach_negative_authority(response)
             return response
 
-        values = reader.query_txt_record(qname_lookup)
+        # Wall names are answered from the wall store only; they never
+        # fall through to the general record store.
+        wall_values = self._wall_txt_values(qname_lookup)
+        if wall_values is not None:
+            values = wall_values
+        else:
+            values = reader.query_txt_record(qname_lookup)
         if not values:
             if is_apex:
                 # Apex name exists; just no TXT here. NODATA.
@@ -450,7 +509,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             self._attach_negative_authority(response)
             return response
 
-        ttl = self.server.ttl
+        ttl = self.server.wall_ttl if wall_values is not None else self.server.ttl
         strings_per_record = [_split_for_txt_strings(v) for v in values]
         rrset = dns.rrset.from_rdata_list(
             name=question.name,
@@ -561,6 +620,19 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 response.set_rcode(dns.rcode.FORMERR)
                 return response
 
+        # Public wall: a packet is either all wall names or none. Wall
+        # ops skip the per-name count cap and the general writer; they
+        # are validated and applied by ``_apply_wall_ops`` once the
+        # TSIG authorizer has passed them.
+        wall_packet = False
+        if getattr(self.server, "wall_store", None) is not None and ops:
+            wall_flags = [is_wall_owner(owner, zone_text) for _, owner, _, _ in ops]
+            if any(wall_flags):
+                if not all(wall_flags):
+                    response.set_rcode(dns.rcode.REFUSED)
+                    return response
+                wall_packet = True
+
         # Resource limits — apply to ADD ops on every UPDATE path
         # (TSIG'd or not). Codex round-16 P1: an authenticated user
         # could otherwise bypass operator storage policy
@@ -616,7 +688,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             if max_ttl > 0 and ttl > max_ttl:
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
-            if max_values_per_name > 0:
+            if max_values_per_name > 0 and not wall_packet:
                 if owner not in adds_per_owner:
                     # First time we see this owner in this UPDATE —
                     # seed the running count with whatever's in the
@@ -656,6 +728,12 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                         log.exception("update_authorizer raised; rejecting UPDATE")
                         response.set_rcode(dns.rcode.SERVFAIL)
                         return response
+            if wall_packet:
+                return self._apply_wall_ops(response, ops, zone_text, key_name)
+        elif wall_packet:
+            # Wall posts are only ever accepted under a user's TSIG key.
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
         else:
             # Un-TSIG'd path: only the self-authenticating claim
             # surface is acceptable, AND only when the operator has
@@ -810,6 +888,112 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 return response
 
         # NOERROR; an UPDATE response carries no answer/authority/etc.
+        return response
+
+    def _apply_wall_ops(
+        self,
+        response: dns.message.Message,
+        ops: List[Tuple[str, str, Optional[str], int]],
+        zone_text: str,
+        key_name,
+    ) -> dns.message.Message:
+        """Validate every wall op in the packet, then apply them all.
+
+        The author is the TSIG key's subject: a post must name that user,
+        carry the key's registered signing key, sit at that user's own wall
+        name in this zone, and pass the node's wall policy. One refusal
+        refuses the whole packet and nothing is written.
+        """
+        store = self.server.wall_store
+        keystore = getattr(self.server, "tsig_keystore", None)
+        if keystore is None or key_name is None:
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
+        try:
+            key = keystore.get(key_name.to_text())
+        except Exception:
+            log.exception("tsig_keystore.get raised during wall UPDATE")
+            response.set_rcode(dns.rcode.SERVFAIL)
+            return response
+        if key is None or not key.is_active():
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
+        subject = (key.subject or "").strip().lower()
+        spk_hex = (key.registered_spk or "").strip().lower()
+        # The subject host may be the node's HTTP hostname beneath the
+        # served zone, so it is not compared with the zone; the key's own
+        # scope binds it to its names instead (below).
+        username, at, _host = subject.partition("@")
+        if not at or not username or not spk_hex:
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
+
+        policy: WallPolicy = self.server.wall_policy
+        own_owner = _normalize_zone(wall_rrset_name(username, zone_text))
+        now = int(time.time())
+        adds: List[Tuple[WallPost, str]] = []
+        deletes: List[str] = []
+        deleted_ids: Set[str] = set()
+        for op, owner, value, _ttl in ops:
+            # Checked against the key itself, not only the authorizer
+            # callable, so a permissive authorizer cannot open wall writes
+            # outside the key's own names.
+            if not key.covers_for_op(owner, op):
+                response.set_rcode(dns.rcode.REFUSED)
+                return response
+            if _normalize_zone(owner) != own_owner or value is None:
+                # Someone else's wall, or a delete of the whole name.
+                response.set_rcode(dns.rcode.REFUSED)
+                return response
+            if op == "delete":
+                deletes.append(value)
+                gone = WallPost.parse_and_verify(value)
+                if gone is not None:
+                    deleted_ids.add(gone.post_id_hex)
+                continue
+            post = WallPost.parse_and_verify(value)
+            if (
+                post is None
+                or not zone_text
+                or USERNAME_RE.fullmatch(post.username) is None
+                or post.ed25519_spk.hex() != spk_hex
+                or post.username != username
+                or post.zone != zone_text
+                or _normalize_zone(owner)
+                != _normalize_zone(wall_rrset_name(post.username, zone_text))
+                or post.ts > now + WALL_CLOCK_SKEW_SECONDS
+                or post.ts < now - policy.max_age_seconds
+                or text_problem(post.text, policy.max_chars) is not None
+            ):
+                response.set_rcode(dns.rcode.REFUSED)
+                return response
+            adds.append((post, value))
+
+        if any(post.post_id_hex in deleted_ids for post, _ in adds):
+            # A delete and an add of the same post in one packet have no
+            # well-defined result; refuse rather than guess the order.
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
+        if adds and not policy.may_post(username):
+            response.set_rcode(dns.rcode.REFUSED)
+            return response
+        # The daily-limit check and every write happen in one store
+        # transaction, so parallel packets cannot both pass the check.
+        try:
+            ok = store.add_local_batch(
+                username,
+                zone_text,
+                adds,
+                now,
+                daily_limit=policy.daily_limit,
+                deletes=deletes,
+            )
+        except Exception:
+            log.exception("wall_store raised during UPDATE apply; SERVFAIL")
+            response.set_rcode(dns.rcode.SERVFAIL)
+            return response
+        if not ok:
+            response.set_rcode(dns.rcode.REFUSED)
         return response
 
 
@@ -1151,6 +1335,8 @@ class _DMPTCPRequestHandler(socketserver.BaseRequestHandler):
     # like normal methods when called on an instance.
     _build_response = _DMPRequestHandler._build_response
     _build_update_response = _DMPRequestHandler._build_update_response
+    _wall_txt_values = _DMPRequestHandler._wall_txt_values
+    _apply_wall_ops = _DMPRequestHandler._apply_wall_ops
     # Helpers transitively called from ``_build_response`` —
     # ``_build_apex_soa_rrset`` for positive-answer SOA assembly and
     # ``_attach_negative_authority`` for NXDOMAIN / NoData responses.
@@ -1251,6 +1437,9 @@ class _ThreadingUDPServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
         apex_aaaa=None,
         apex_ns=None,
         apex_soa_rname=None,
+        wall_store=None,
+        wall_policy=None,
+        wall_ttl=DEFAULT_WALL_TTL,
         semaphore=None,
     ):
         super().__init__(server_address, handler_cls)
@@ -1280,6 +1469,10 @@ class _ThreadingUDPServer(socketserver.ThreadingMixIn, socketserver.UDPServer):
         self.apex_aaaa = apex_aaaa or None
         self.apex_ns = apex_ns or None
         self.apex_soa_rname = apex_soa_rname or None
+        # Public wall: posts live in their own store, never the writer.
+        self.wall_store = wall_store
+        self.wall_policy = wall_policy
+        self.wall_ttl = int(wall_ttl)
         # ``semaphore`` lets the caller (DMPDnsServer) hand in a
         # shared bounded-worker budget so UDP + TCP listeners enforce
         # ONE global cap of ``max_concurrency`` handler threads
@@ -1369,6 +1562,9 @@ class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         apex_aaaa=None,
         apex_ns=None,
         apex_soa_rname=None,
+        wall_store=None,
+        wall_policy=None,
+        wall_ttl=DEFAULT_WALL_TTL,
         semaphore=None,
     ):
         super().__init__(server_address, handler_cls)
@@ -1396,6 +1592,9 @@ class _ThreadingTCPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
         self.apex_aaaa = apex_aaaa or None
         self.apex_ns = apex_ns or None
         self.apex_soa_rname = apex_soa_rname or None
+        self.wall_store = wall_store
+        self.wall_policy = wall_policy
+        self.wall_ttl = int(wall_ttl)
         # ``_semaphore`` (work permit, shared with UDP) caps in-flight
         # handler work — query parsing, response building, sendall.
         # Acquired lazily inside the handler AFTER the message body
@@ -1492,6 +1691,9 @@ class DMPDnsServer:
         apex_aaaa: Optional[str] = None,
         apex_ns: Optional[str] = None,
         apex_soa_rname: Optional[str] = None,
+        wall_store: Optional["WallStore"] = None,
+        wall_policy: Optional[WallPolicy] = None,
+        wall_ttl: int = DEFAULT_WALL_TTL,
         tcp_enabled: bool = True,
     ):
         """``writer``, a TSIG source, and ``allowed_zones`` together
@@ -1580,6 +1782,14 @@ class DMPDnsServer:
         self.apex_aaaa = apex_aaaa or None
         self.apex_ns = apex_ns or None
         self.apex_soa_rname = apex_soa_rname or None
+        # Public wall. With ``wall_store`` set, ``wall.id-<hash>.<zone>``
+        # and ``_dnsmesh-wall.<zone>`` are answered from it and wall
+        # UPDATEs land in it; without it nothing about the server changes.
+        if wall_store is not None and wall_policy is None:
+            raise ValueError("wall_store needs a wall_policy")
+        self.wall_store = wall_store
+        self.wall_policy = wall_policy
+        self.wall_ttl = int(wall_ttl)
         self.tcp_enabled = bool(tcp_enabled)
         self._server: Optional[_ThreadingUDPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -1614,6 +1824,9 @@ class DMPDnsServer:
             "apex_aaaa": self.apex_aaaa,
             "apex_ns": self.apex_ns,
             "apex_soa_rname": self.apex_soa_rname,
+            "wall_store": self.wall_store,
+            "wall_policy": self.wall_policy,
+            "wall_ttl": self.wall_ttl,
         }
 
     def start(self) -> None:

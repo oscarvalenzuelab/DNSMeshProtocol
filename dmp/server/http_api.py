@@ -43,6 +43,7 @@ import logging
 import os
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 from typing import Optional
@@ -77,6 +78,7 @@ def _is_public_bind(host: str) -> bool:
     return True
 
 
+from dmp.core.wall import USERNAME_RE
 from dmp.network.base import DNSRecordReader, DNSRecordStore, DNSRecordWriter
 from dmp.server.metrics import REGISTRY
 from dmp.server.rate_limit import RateLimit, TokenBucketLimiter
@@ -306,6 +308,12 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         # (claim_provider_zone, capabilities, version) was absorbed
         # into the signed heartbeat wire in M9.1.1.
         parsed = urlsplit(self.path)
+        if parsed.path == "/v1/wall":
+            return self._handle_wall_feed()
+        if parsed.path == "/v1/wall/policy":
+            return self._handle_wall_policy(parsed.query)
+        if parsed.path == "/wall":
+            return self._handle_wall_page()
         if parsed.path == "/v1/sync/digest":
             return self._handle_sync_digest(parsed.query)
         if parsed.path == "/v1/sync/cluster-manifest":
@@ -437,6 +445,107 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         # Newest first. Self typically wins this sort on solo nodes.
         return sorted(merged.values(), key=lambda r: r.ts, reverse=True)
 
+    def _wall_ready(self) -> bool:
+        return (
+            getattr(self.server, "wall_store", None) is not None
+            and getattr(self.server, "wall_policy", None) is not None
+        )
+
+    def _wall_gate(self) -> Optional[int]:
+        """Status already sent (404 wall off, 429 over budget), or None to go on."""
+        if not self._wall_ready():
+            self._send_json(404, {"error": "not found"})
+            return 404
+        if not self._check_rate_limit():
+            return 429
+        return None
+
+    def _handle_wall_feed(self) -> int:
+        blocked = self._wall_gate()
+        if blocked is not None:
+            return blocked
+        try:
+            rows = self.server.wall_store.list_feed(int(time.time()))
+        except Exception:
+            return self._wall_failed("/v1/wall")
+        payload = json.dumps(
+            {
+                "zone": self.server.wall_zone,
+                "posts": [
+                    {
+                        "id": r.post_id,
+                        "author": r.author,
+                        "origin": r.origin,
+                        "ts": r.ts,
+                        "text": r.text,
+                        "wire": r.wire,
+                    }
+                    for r in rows
+                ],
+            }
+        ).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Cache-Control", "public, max-age=30")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+        return 200
+
+    def _handle_wall_policy(self, query: str) -> int:
+        blocked = self._wall_gate()
+        if blocked is not None:
+            return blocked
+        raw = (parse_qs(query).get("user") or [""])[0].strip().lower()
+        user = raw if USERNAME_RE.fullmatch(raw) else None
+        used = None
+        if user is not None:
+            now = int(time.time())
+            try:
+                used = self.server.wall_store.count_local_since(
+                    user, self.server.wall_zone.lower(), now - 86400
+                )
+            except Exception:
+                return self._wall_failed("/v1/wall/policy")
+        out = self.server.wall_policy.public_dict(user, used)
+        if user is not None and not self.server.wall_zone:
+            # No served zone: every wall UPDATE is refused, so say so.
+            out["allowed"] = False
+            out["remaining"] = 0
+        self._send_json(200, out)
+        return 200
+
+    def _wall_failed(self, route: str) -> int:
+        log.exception(
+            "wall 500: route=%s remote=%s", route, self.client_address[0] or "-"
+        )
+        self._send_json(500, {"error": "internal error"})
+        return 500
+
+    def _handle_wall_page(self) -> int:
+        blocked = self._wall_gate()
+        if blocked is not None:
+            return blocked
+        from dmp.server.wall_html import render_wall_page
+
+        now = int(time.time())
+        try:
+            rows = self.server.wall_store.list_feed(now)
+        except Exception:
+            return self._wall_failed("/wall")
+        data = render_wall_page(rows, zone=self.server.wall_zone, now=now).encode(
+            "utf-8"
+        )
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header(
+            "Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"
+        )
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        return 200
+
     def _handle_root(self) -> int:
         """GET /  -- friendly landing page.
 
@@ -514,6 +623,11 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
                 "for a full walkthrough.</small></p>"
             )
 
+        wall_line = (
+            '<li><strong>Wall:</strong> <a href="/wall">Public wall</a></li>\n'
+            if self._wall_ready()
+            else ""
+        )
         records_line = (
             f"<li><strong>Records served:</strong> {record_count}</li>"
             if record_count is not None
@@ -685,7 +799,7 @@ pre {{ background: #f6f8fa; border: 1px solid #d1d9e0; padding: 0.6em 0.8em; bor
 {records_line}
 {spk_line}
 <li><strong>API:</strong> <a href="/health">/health</a> &middot; <a href="/stats">/stats</a></li>
-</ul>
+{wall_line}</ul>
 
 {registration_block}
 
@@ -1542,6 +1656,9 @@ class _BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         claim_provider_zone: str = "",
         advertised_capabilities: int = 0,
         tsig_keystore=None,
+        wall_store=None,
+        wall_policy=None,
+        wall_zone: str = "",
     ):
         super().__init__(addr, handler)
         self.store = store
@@ -1592,6 +1709,10 @@ class _BoundedThreadingHTTPServer(ThreadingMixIn, HTTPServer):
         # M9.2.3 — TSIG keystore exposed to the handler on
         # POST /v1/registration/tsig-confirm. None disables the route.
         self.tsig_keystore = tsig_keystore
+        # Public wall: None store disables /v1/wall*, /wall (404).
+        self.wall_store = wall_store
+        self.wall_policy = wall_policy
+        self.wall_zone = str(wall_zone or "")
         self._semaphore = threading.Semaphore(max_concurrency)
 
     def process_request(self, request, client_address):
@@ -1653,8 +1774,14 @@ class DMPHttpApi:
         claim_provider_zone: str = "",
         advertised_capabilities: int = 0,
         tsig_keystore=None,
+        wall_store=None,
+        wall_policy=None,
+        wall_zone: str = "",
     ):
         self.store = store
+        self.wall_store = wall_store
+        self.wall_policy = wall_policy
+        self.wall_zone = str(wall_zone or "")
         self.host = host
         self.port = port
         self.bearer_token = bearer_token
@@ -1810,6 +1937,9 @@ class DMPHttpApi:
             claim_provider_zone=self.claim_provider_zone,
             advertised_capabilities=self.advertised_capabilities,
             tsig_keystore=self.tsig_keystore,
+            wall_store=self.wall_store,
+            wall_policy=self.wall_policy,
+            wall_zone=self.wall_zone,
         )
         self.port = self._server.server_address[1]
         self._thread = threading.Thread(

@@ -274,6 +274,64 @@ the squatter's record. Mitigations:
 - Pin contacts out-of-band before treating any delivered message as
   authenticated.
 
+### Public wall posts
+
+The public wall is a feed of short text posts. Each post is signed by
+the author's identity key. A node accepts a post only from the author's
+own node zone.
+
+What this does not give you:
+
+- **Posts are public and not encrypted.** Anyone can read them over
+  HTTP or DNS. Feeds are not private.
+- **Reading a wall over DNS tells your resolver which walls you read.**
+  The resolver sees every query name. Use the HTTP feed over TLS, or
+  a resolver you trust, if that matters.
+- **A node operator can hide a post on their node but cannot
+  delete it elsewhere.** Block lists are per node, and cover a post, an
+  author, or a whole zone (`zone:<zone>`, which also stops the node
+  reading that zone). Blocked posts are hidden; blocked posts copied
+  from peers are also deleted and not copied in again while blocked. A blocked post stays on
+  every other node that holds it, except that blocking a post made on
+  this node drops it from this node's index, so peers that copy this
+  node drop it under the absence rule below.
+- **A peer cannot push a node's own posts out.** A node's own posts
+  leave only by age or by their author's delete. Posts copied from peers are capped per peer zone
+  and in total, so a peer that floods posts, even future-dated ones,
+  cannot push a node's own posts out of storage or out of its DNS
+  answers. The shared feed page shows the newest posts of any origin,
+  so a flood can still fill that page until the operator blocks the
+  zone.
+- **An origin's hide or an author's delete reaches peers only in part.**
+  Under the absence rule, a peer drops a post the origin stops serving
+  only if the origin still serves other posts and the post is dated
+  after the oldest one the origin still serves. The rule does not drop
+  older posts, posts that roll off the origin's index, or posts dated in
+  the same second as the oldest one served; an empty or unreadable index
+  applies no rule at all. Separately from that rule, a peer's own caps,
+  block list and age limit can remove any copied post. A failed read
+  never removes anything.
+- **A block takes effect within seconds, on fresh answers.** Answers
+  already handed out can be cached: the HTTP feed for 30 seconds and
+  DNS answers for their 300-second TTL.
+- **A signature proves the author's key, not the person.** Publishing
+  on the author's own node needs two things: the author's identity
+  signing key, and an active TSIG key scoped to the author's wall name.
+  Someone who has only the signing key can sign posts as that author,
+  but cannot submit them to the author's node. Peers accept such a
+  forged post only if it is served from the author's own zone, so it
+  reaches other nodes only if whoever serves that zone publishes it.
+  A peer looks up the author's identity record before it accepts any
+  new post from them, so after the author rotates that key, posts
+  signed with the old one are rejected once the identity lookup returns
+  the new key; resolver caches can delay that by up to the record's
+  TTL. If the newest identity
+  records tie on timestamp with different keys, the peer accepts no new
+  post from that author until the tie is resolved.
+- **Spam is limited, not prevented.** Each node sets a daily limit per
+  user, a length cap and a posting mode. Peers also cap how much one
+  zone can cost a node per cycle.
+
 ### Unreviewed cryptography
 
 DMP is **non-certified** software. The protocol has not been
