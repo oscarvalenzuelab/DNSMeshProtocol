@@ -117,3 +117,45 @@ def test_a_dispatched_gate_files_no_issue():
     assert "gate" in inputs
     assert "inputs.gate" in str(doc["jobs"]["report"]["if"])
     assert "-f gate=true" in _dispatch_step()["run"].replace("--field", "-f")
+
+
+# A workflow_dispatch run is recorded on the head commit but is left out of the
+# pull request's status rollup, which is what the merge box and `gh pr checks`
+# read. Measured on the test refresh pull request #241: CI and security both
+# executed and passed on its head, and the rollup listed only the CLA check,
+# reading SUCCESS. So the verdict is carried onto the pull request as commit
+# statuses, which the rollup does include.
+
+
+def _gate_job() -> dict:
+    jobs = _load(REFRESH)["jobs"]
+    assert "gate" in jobs, "lockfile-refresh.yml has no `gate` job"
+    return jobs["gate"]
+
+
+def test_the_dispatch_marks_every_gate_pending_on_the_head():
+    # Pending until a verdict lands, so a gate job that never finishes leaves
+    # the pull request visibly unfinished instead of green on the CLA alone.
+    run = _dispatch_step()["run"]
+    assert "/statuses/" in run and "pending" in run
+    assert "pull-request-head-sha" in str(_dispatch_step().get("env", {}))
+
+
+def test_the_gate_job_waits_for_every_gate_and_posts_its_verdict():
+    job = _gate_job()
+    assert "refresh" in job["needs"]
+    assert job.get("permissions", {}).get("statuses") == "write"
+    body = "\n".join(str(s.get("run", "")) for s in job["steps"])
+    for path in _pr_gates():
+        assert path.name in body, f"the gate job does not wait for {path.name}"
+    assert "gh run watch" in body
+    assert "/statuses/" in body
+    for state in ("success", "failure", "error"):
+        assert state in body, f"the gate job never posts a {state!r} status"
+
+
+def test_the_gate_job_runs_only_when_there_is_a_pull_request_to_gate():
+    guard = str(_gate_job().get("if", ""))
+    assert "needs.refresh.outputs" in guard
+    outputs = _refresh_job().get("outputs", {})
+    assert "head-sha" in outputs and "operation" in outputs
