@@ -110,27 +110,47 @@ def test_expired_seen_wire_gives_no_edge(dns) -> None:
     assert (_spk("a.mesh.test"), _spk("c.mesh.test")) in edges
 
 
-def test_self_heartbeat_outside_replay_window_is_still_rejected(dns) -> None:
+@pytest.mark.parametrize("self_age", [301, 899])
+def test_self_heartbeat_inside_three_refresh_intervals_is_live(dns, self_age) -> None:
     _mesh(dns, self_age=60, seen_age=400)
-    dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=301)]
+    dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=self_age)]
+    result = da.aggregate(ZONES, now=NOW)
+    assert _spk("a.mesh.test") in {n.operator_spk_hex for n in result.nodes}
+    assert _edges(result) == ALL_EDGES
+
+
+def test_self_heartbeat_older_than_three_refresh_intervals_is_rejected(dns) -> None:
+    _mesh(dns, self_age=60, seen_age=400)
+    # a stopped 901s ago: its own row and every republished copy of it
+    # carry that last ts.
+    dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=901)]
+    for z, other in (("b.mesh.test", "c.mesh.test"), ("c.mesh.test", "b.mesh.test")):
+        dns[seen_rrset_name(z)] = [
+            _wire("a.mesh.test", age=901),
+            _wire(other, age=400),
+        ]
     result = da.aggregate(ZONES, now=NOW)
     a = _spk("a.mesh.test")
-    # a's stale self-row neither lists a nor lets a originate edges.
+    # a's stale self-row neither lists a nor lets a originate edges,
+    # and edges into a are dropped because a is not listed.
     assert a not in {n.operator_spk_hex for n in result.nodes}
-    assert not any(f == a for f, _ in _edges(result))
-    # b and c still see each other and a.
-    assert len(result.seen_edges) == 4
+    assert not any(a in e for e in _edges(result))
+    assert _edges(result) == {
+        (_spk("b.mesh.test"), _spk("c.mesh.test")),
+        (_spk("c.mesh.test"), _spk("b.mesh.test")),
+    }
 
 
 def test_stale_seen_wire_does_not_list_a_node_on_its_own(dns) -> None:
     # d publishes no zone of its own; only a republishes it, 400s old.
     d = "d.mesh.test"
     _mesh(dns, self_age=60, seen_age=60)
-    dns[seen_rrset_name("a.mesh.test")].append(_wire(d, age=400))
+    dns[seen_rrset_name("a.mesh.test")].append(_wire(d, age=1000))
     result = da.aggregate(ZONES, now=NOW)
     assert _spk(d) not in {n.operator_spk_hex for n in result.nodes}
-    # The edge is still recorded; renderers skip edges to unlisted nodes.
-    assert (_spk("a.mesh.test"), _spk(d)) in _edges(result)
+    # An edge to a key that is not in the node list is not published:
+    # a hostile seed could otherwise mint edges to arbitrary keys.
+    assert (_spk("a.mesh.test"), _spk(d)) not in _edges(result)
 
 
 def test_fresh_seen_wire_still_lists_a_peer_without_its_own_zone(dns) -> None:
@@ -139,3 +159,42 @@ def test_fresh_seen_wire_still_lists_a_peer_without_its_own_zone(dns) -> None:
     dns[seen_rrset_name("a.mesh.test")].append(_wire(d, age=100))
     result = da.aggregate(ZONES, now=NOW)
     assert _spk(d) in {n.operator_spk_hex for n in result.nodes}
+
+
+def test_edge_to_unlisted_key_is_dropped_even_when_fresh_elsewhere(dns) -> None:
+    # A seen wire whose signer never has a live wire anywhere is not a node.
+    _mesh(dns, self_age=60, seen_age=60)
+    dns[seen_rrset_name("a.mesh.test")].append(_wire("x.mesh.test", age=2000))
+    result = da.aggregate(ZONES, now=NOW)
+    listed = {n.operator_spk_hex for n in result.nodes}
+    for e in result.seen_edges:
+        assert e["from_spk"] in listed and e["to_spk"] in listed
+    assert len(result.seen_edges) == 6
+
+
+def test_future_dated_seen_wire_cannot_pin_last_seen_ts(dns) -> None:
+    _mesh(dns, self_age=60, seen_age=60)
+    dns[seen_rrset_name("a.mesh.test")].append(_wire("b.mesh.test", age=-301))
+    result = da.aggregate(ZONES, now=NOW)
+    for e in result.seen_edges:
+        assert e["last_seen_ts"] <= NOW
+    assert len(result.seen_edges) == 6
+
+
+def test_future_dated_self_heartbeat_is_rejected(dns) -> None:
+    _mesh(dns, self_age=60, seen_age=60)
+    dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=-301)]
+    result = da.aggregate(ZONES, now=NOW)
+    a = _spk("a.mesh.test")
+    # a is still listed through b's and c's seen wires, but its own
+    # future-dated self-row is refused, so a originates no edges.
+    assert not any(f == a for f, _ in _edges(result))
+    for n in result.nodes:
+        assert n.ts <= NOW + 300
+
+
+def test_slightly_future_self_heartbeat_is_accepted(dns) -> None:
+    # Clock skew up to 300s is tolerated, as before.
+    _mesh(dns, self_age=60, seen_age=60)
+    dns[heartbeat_rrset_name("a.mesh.test")] = [_wire("a.mesh.test", age=-200)]
+    assert _edges(da.aggregate(ZONES, now=NOW)) == ALL_EDGES

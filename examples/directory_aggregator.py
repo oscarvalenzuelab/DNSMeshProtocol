@@ -56,11 +56,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from dmp.core.heartbeat import HeartbeatRecord  # noqa: E402
 from dmp.network.resolver_pool import ResolverPool  # noqa: E402
 from dmp.server.heartbeat_worker import (  # noqa: E402
+    HEARTBEAT_FRESHNESS_SECONDS,
     heartbeat_rrset_name,
     seen_rrset_name,
 )
 
 log = logging.getLogger("dmp-directory-aggregator")
+
+# Clock-skew allowance for a wire's ts in the future, same as the
+# protocol default in parse_and_verify.
+_FUTURE_SKEW_SECONDS = 300
 
 
 # Curated public resolvers for the reachability matrix. The set is
@@ -362,20 +367,25 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             continue
         valid_seed_zones.append(zone)
         for source, wire in _fetch_zone_wires(reader, zone):
-            # The 300s ts window is a liveness/replay guard: a captured
-            # old wire must not make a node look live. A seen wire is a
-            # peer's heartbeat republished by the seed; it keeps the
-            # peer's original ts, so it is routinely older than the
-            # window. For the federation edge only signature and exp
-            # matter. The node list keeps the window for every source.
-            live = HeartbeatRecord.parse_and_verify(wire, now=now_i)
-            record = live
-            if record is None and source == "seen":
-                record = HeartbeatRecord.parse_and_verify(
-                    wire, now=now_i, ts_skew_seconds=10**9
-                )
-            if record is None:
+            # Signature and exp are checked for every wire. The ts
+            # checks are done here rather than by parse_and_verify:
+            #   - future-dated beyond the clock-skew allowance: refused
+            #     for every source, so a wire cannot pin a node's ts or
+            #     an edge's last_seen_ts in the future;
+            #   - older than HEARTBEAT_FRESHNESS_SECONDS (three refresh
+            #     intervals): not live. A stale wire must not make a
+            #     node look live, so only live wires enter the node list
+            #     or name a seed as an edge's origin.
+            # A seen wire is a peer's heartbeat republished by the seed
+            # and keeps the peer's original ts, so it may be older than
+            # that and still record the edge; the edge is only
+            # published if both ends are listed as live nodes.
+            record = HeartbeatRecord.parse_and_verify(
+                wire, now=now_i, ts_skew_seconds=10**9
+            )
+            if record is None or record.ts - now_i > _FUTURE_SKEW_SECONDS:
                 continue
+            live = now_i - record.ts <= HEARTBEAT_FRESHNESS_SECONDS
             spk_hex = bytes(record.operator_spk).hex()
             if source == "seen":
                 from_spk = seed_self_spk.get(zone)
@@ -383,7 +393,7 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
                     edges[(from_spk, spk_hex)] = max(
                         edges.get((from_spk, spk_hex), 0), int(record.ts)
                     )
-            if live is None:
+            if not live:
                 continue
             key = (spk_hex, record.endpoint)
             existing = pool.get(key)
@@ -454,9 +464,14 @@ def aggregate(seeds: List[str], *, now: Optional[int] = None) -> AggregateResult
             )
         )
 
+    # Edges are published only between listed nodes: a seed can put
+    # any signed wire in its seen RRset, and an edge to a key with no
+    # live wire anywhere would advertise a node nobody can reach.
+    listed = {n.operator_spk_hex for n in enriched}
     seen_edges = [
         {"from_spk": a, "to_spk": b, "last_seen_ts": ts}
         for (a, b), ts in sorted(edges.items())
+        if a in listed and b in listed
     ]
     resolver_checks = _resolver_reachability(_RESOLVERS, valid_seed_zones)
 

@@ -1781,3 +1781,110 @@ class TestPublicSeedUrlSafety:
         # whole point of this defense. A future refactor that drops
         # the flag would silently re-open the SSRF bypass.
         assert captured["kwargs"].get("allow_redirects") is False
+
+
+# ---------------------------------------------------------------------------
+# Self-heartbeat freshness (#231): fixed-rate ticks and a short DNS TTL so
+# a live node's heartbeat stays well inside the readers' freshness window.
+# ---------------------------------------------------------------------------
+
+
+class _FakeClock:
+    def __init__(self) -> None:
+        self.t = 1000.0
+
+
+class _FakeStopEvent:
+    """Records each wait and advances the fake clock by it; stops the
+    loop after ``limit`` waits."""
+
+    def __init__(self, clock: _FakeClock, limit: int) -> None:
+        self.clock = clock
+        self.limit = limit
+        self.waits: list = []
+
+    def is_set(self) -> bool:
+        return len(self.waits) >= self.limit
+
+    def wait(self, timeout: float) -> bool:
+        self.waits.append(timeout)
+        self.clock.t += timeout
+        return self.is_set()
+
+
+def test_ticks_run_at_a_fixed_rate_not_interval_after_each_tick(
+    store: SeenStore, monkeypatch
+) -> None:
+    import dmp.server.heartbeat_worker as hw
+
+    clock = _FakeClock()
+    monkeypatch.setattr(hw.time, "monotonic", lambda: clock.t)
+    cfg = HeartbeatWorkerConfig(
+        self_endpoint="https://self.example", version="0.1.0", interval_seconds=300
+    )
+    worker = HeartbeatWorker(cfg, _signer(), store)
+    starts: list = []
+
+    def slow_tick(**_kw) -> int:
+        starts.append(clock.t)
+        clock.t += 100  # a tick that takes 100s
+        return 0
+
+    worker.tick_once = slow_tick
+    worker._stop_event = _FakeStopEvent(clock, limit=3)
+    worker._run()
+    assert starts == [1000.0, 1300.0, 1600.0]
+
+
+def test_overrunning_tick_starts_the_next_one_immediately(
+    store: SeenStore, monkeypatch
+) -> None:
+    import dmp.server.heartbeat_worker as hw
+
+    clock = _FakeClock()
+    monkeypatch.setattr(hw.time, "monotonic", lambda: clock.t)
+    cfg = HeartbeatWorkerConfig(
+        self_endpoint="https://self.example", version="0.1.0", interval_seconds=300
+    )
+    worker = HeartbeatWorker(cfg, _signer(), store)
+    starts: list = []
+
+    def tick(**_kw) -> int:
+        starts.append(clock.t)
+        clock.t += 400 if len(starts) == 1 else 10
+        return 0
+
+    worker.tick_once = tick
+    worker._stop_event = _FakeStopEvent(clock, limit=3)
+    worker._run()
+    assert starts[:3] == [1000.0, 1400.0, 1700.0]
+
+
+class _TTLRecordingWriter(InMemoryDNSStore):
+    def __init__(self) -> None:
+        super().__init__()
+        self.ttls: dict = {}
+
+    def publish_txt_record(self, name: str, value: str, ttl: int = 300) -> bool:
+        self.ttls[name] = ttl
+        return super().publish_txt_record(name, value, ttl)
+
+
+def test_own_heartbeat_dns_ttl_is_short_but_wire_exp_is_unchanged(
+    store: SeenStore, now: int
+) -> None:
+    from dmp.server.heartbeat_worker import heartbeat_dns_ttl
+
+    writer = _TTLRecordingWriter()
+    cfg = HeartbeatWorkerConfig(
+        self_endpoint="https://self.example",
+        version="0.1.0",
+        interval_seconds=300,
+        dns_zone="self.example",
+    )
+    HeartbeatWorker(cfg, _signer(), store, record_writer=writer).tick_once(now=now)
+    name = heartbeat_rrset_name("self.example")
+    assert writer.ttls[name] == heartbeat_dns_ttl(300) == 360
+    [wire] = writer.query_txt_record(name)
+    rec = HeartbeatRecord.parse_and_verify(wire, now=now)
+    assert rec.exp - rec.ts == 86_400

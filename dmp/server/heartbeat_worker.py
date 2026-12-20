@@ -53,6 +53,26 @@ log = logging.getLogger(__name__)
 # Defaults — tuneable via env on DMPNode startup.
 DEFAULT_INTERVAL_SECONDS = 300  # 5 minutes
 DEFAULT_TTL_SECONDS = 86_400  # 24 hours
+# How long past one refresh interval a self-heartbeat may sit in a DNS
+# cache. The record's DNS TTL is interval + this, so a resolver never
+# serves a copy older than about two intervals; the store expiry is
+# the same value, and the slack covers a late tick so the record never
+# lapses between refreshes.
+HEARTBEAT_DNS_TTL_SLACK_SECONDS = 60
+# Readers treat a self-heartbeat as live while its ts is within this
+# many refresh intervals of now. A live node publishing on schedule is
+# at most about two intervals old when read (one interval since the
+# last refresh, plus the DNS TTL); three leaves a full interval spare.
+# The same number bounds how long a dead node can still be listed.
+HEARTBEAT_FRESHNESS_INTERVALS = 3
+HEARTBEAT_FRESHNESS_SECONDS = HEARTBEAT_FRESHNESS_INTERVALS * DEFAULT_INTERVAL_SECONDS
+
+
+def heartbeat_dns_ttl(interval_seconds: int) -> int:
+    """DNS TTL for a node's own heartbeat record."""
+    return int(interval_seconds) + HEARTBEAT_DNS_TTL_SLACK_SECONDS
+
+
 DEFAULT_MAX_PEERS = 25
 # Cooldown applied to a peer that fails a single tick. Next tick we
 # skip it. Counter resets on successful contact.
@@ -482,13 +502,22 @@ class HeartbeatWorker:
     def _run(self) -> None:
         # First tick runs immediately so a fresh node publishes a
         # heartbeat without waiting `interval_seconds` for the first
-        # sweep.
+        # sweep. Later ticks start on a fixed schedule, so the time a
+        # tick takes does not push the next refresh out and the
+        # heartbeat never ages past one interval plus a late tick. A
+        # tick that overruns its slot is followed straight away.
+        interval = self._cfg.interval_seconds
+        next_at = time.monotonic()
         while not self._stop_event.is_set():
             try:
                 self.tick_once()
             except Exception:
                 log.exception("heartbeat tick raised; continuing")
-            self._stop_event.wait(self._cfg.interval_seconds)
+            next_at += interval
+            now_m = time.monotonic()
+            if next_at < now_m:
+                next_at = now_m
+            self._stop_event.wait(next_at - now_m)
 
     def tick_once(self, *, now: Optional[int] = None) -> int:
         """Run one tick synchronously. Returns the number of peer zones
@@ -582,9 +611,12 @@ class HeartbeatWorker:
                     name,
                 )
         try:
+            # Short DNS TTL: the wire's own exp stays ttl_seconds, but
+            # a cached copy of a liveness record must not outlive the
+            # next refresh by much.
             ok = bool(
                 self._record_writer.publish_txt_record(
-                    name, wire, ttl=self._cfg.ttl_seconds
+                    name, wire, ttl=heartbeat_dns_ttl(self._cfg.interval_seconds)
                 )
             )
         except Exception:
