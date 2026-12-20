@@ -919,15 +919,11 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             return response
         subject = (key.subject or "").strip().lower()
         spk_hex = (key.registered_spk or "").strip().lower()
-        username, at, host = subject.partition("@")
-        # The key's subject binds it to one user in one zone; a key for
-        # ``alice@other.zone`` never writes this zone's wall.
-        if (
-            not at
-            or not username
-            or not spk_hex
-            or _normalize_zone(host) != _normalize_zone(zone_text)
-        ):
+        # The subject host may be the node's HTTP hostname beneath the
+        # served zone, so it is not compared with the zone; the key's own
+        # scope binds it to its names instead (below).
+        username, at, _host = subject.partition("@")
+        if not at or not username or not spk_hex:
             response.set_rcode(dns.rcode.REFUSED)
             return response
 
@@ -937,6 +933,12 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         adds: List[Tuple[WallPost, str]] = []
         deletes: List[str] = []
         for op, owner, value, _ttl in ops:
+            # Checked against the key itself, not only the authorizer
+            # callable, so a permissive authorizer cannot open wall writes
+            # outside the key's own names.
+            if not key.covers_for_op(owner, op):
+                response.set_rcode(dns.rcode.REFUSED)
+                return response
             if _normalize_zone(owner) != own_owner or value is None:
                 # Someone else's wall, or a delete of the whole name.
                 response.set_rcode(dns.rcode.REFUSED)

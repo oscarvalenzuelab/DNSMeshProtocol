@@ -517,17 +517,6 @@ def test_wall_store_without_policy_is_refused(record_store, wall_store):
         DMPDnsServer(record_store, port=0, wall_store=wall_store)
 
 
-def test_key_for_another_zone_refused(record_store, keystore, wall_store):
-    key = _key(keystore, "alice", ALICE, subject="alice@other.zone")
-    server = _start(record_store, keystore, wall_store=wall_store)
-    try:
-        rc = _send(server, _update(key, adds=[(ALICE_WALL, _wire(ALICE))]))
-    finally:
-        server.stop()
-    assert rc == dns.rcode.REFUSED
-    assert wall_store.list_feed(int(time.time())) == []
-
-
 def test_two_zones_never_mix(record_store, keystore, wall_store):
     other = "other.test"
     key_a = _key(keystore, "alice", ALICE)
@@ -624,3 +613,45 @@ def test_blocked_local_post_not_served(record_store, keystore, tmp_path):
     assert rc == dns.rcode.NOERROR
     assert own.rcode() == dns.rcode.NXDOMAIN
     assert idx.rcode() == dns.rcode.NXDOMAIN
+
+
+def test_subject_host_below_zone_can_post(record_store, keystore, wall_store):
+    """Registration lets the subject host be the node's HTTP hostname under
+    the served zone; such a user still posts to the zone's wall."""
+    key = _key(keystore, "alice", ALICE, subject="alice@api.example.com")
+    server = _start(record_store, keystore, wall_store=wall_store)
+    try:
+        rc = _send(server, _update(key, adds=[(ALICE_WALL, _wire(ALICE))]))
+    finally:
+        server.stop()
+    assert rc == dns.rcode.NOERROR
+    assert len(wall_store.list_feed(int(time.time()))) == 1
+
+
+def test_key_scope_binds_wall_writes_even_with_open_authorizer(
+    record_store, keystore, wall_store
+):
+    """The key's own scope is checked for wall ops, independent of the
+    authorizer callable, so a permissive authorizer cannot open cross-zone
+    wall writes."""
+    key = keystore.mint(
+        name="alice",
+        allowed_suffixes=(identity_domain("alice", "other.zone"),),
+        subject=f"alice@{ZONE}",
+        registered_spk=ALICE.get_signing_public_key_bytes().hex(),
+    )
+    wire = _wire(ALICE)
+    server = _start(
+        record_store,
+        keystore,
+        wall_store=wall_store,
+        update_authorizer=lambda _key_name, _op, _owner: True,
+    )
+    try:
+        rc_add = _send(server, _update(key, adds=[(ALICE_WALL, wire)]))
+        rc_del = _send(server, _update(key, delete_values=[(ALICE_WALL, wire)]))
+    finally:
+        server.stop()
+    assert rc_add == dns.rcode.REFUSED
+    assert rc_del == dns.rcode.REFUSED
+    assert wall_store.list_feed(int(time.time())) == []
