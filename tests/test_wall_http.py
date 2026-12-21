@@ -273,7 +273,10 @@ def test_home_page_renderer_escapes_every_field():
     assert f'<span class="h">@{esc}</span>' in page
     assert f'<div class="via">via {esc}</div>' in page
     assert f'<div class="text">{esc}</div>' in page
-    assert f'href="https://p.example/{esc}"' in page
+    assert f'<a class="peer" href="https://p.example/{esc}">' in page
+    assert f'<td><a href="https://p.example/{esc}">' in page
+    assert f"<td>{esc}</td>" in page  # the peer's version
+    assert "<td><code>&lt;script" in page  # its operator key, shortened
 
 
 def test_home_page_says_via_only_for_other_nodes():
@@ -323,6 +326,13 @@ def test_home_page_describes_the_posting_policy():
     nobody = _home([], policy=WallPolicy(posting="nobody"))
     assert "Posting is turned off on this node" in nobody
     assert "Nobody (posts from other nodes still show)" in nobody
+    assert "Be the first" not in nobody
+    assert "Be the first" in _home([])
+    no_zone = _home([], zone="")
+    assert "Nobody (this node has no wall zone set)" in no_zone
+    assert "Posting is turned off on this node" in no_zone
+    assert "Be the first" not in no_zone
+    assert "<dd>90 minutes</dd>" in _home([], policy=WallPolicy(max_age_seconds=5400))
     custom = _home(
         [], policy=WallPolicy(max_chars=100, daily_limit=5, max_age_seconds=7200)
     )
@@ -350,10 +360,32 @@ def test_wall_routes_429_when_the_limiter_refuses(tmp_path):
     api.rate_limiter = _Refuse()
     api.start()
     try:
-        for p in ("/v1/wall", "/v1/wall/policy", "/wall", "/"):
-            r = requests.get(_base(api) + p, timeout=5)
+        for p in ("/v1/wall", "/v1/wall/policy", "/"):
+            r = requests.get(_base(api) + p, timeout=5, allow_redirects=False)
             assert r.status_code == 429, p
             assert r.json() == {"error": "rate limit exceeded"}
+        # The redirect itself does not spend the budget.
+        r = requests.get(_base(api) + "/wall", timeout=5, allow_redirects=False)
+        assert r.status_code == 302
     finally:
         api.stop()
         wall.close()
+
+
+def test_home_page_shows_the_operator_key_without_discovery():
+    from dmp.server.home_html import HomePage, render_home
+
+    page = render_home(
+        HomePage(
+            identity="https://node.example",
+            host="node.example",
+            zone=ZONE,
+            version="1",
+            now=1,
+            operator_spk_hex="ab12cd",
+            peers=None,
+        )
+    )
+    assert "<code>ab12cd</code>" in page
+    assert "Discovery is off on this node." in page
+    assert "heartbeat guide" in page

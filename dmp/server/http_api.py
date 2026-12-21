@@ -523,10 +523,14 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         return 500
 
     def _handle_wall_page(self) -> int:
-        """GET /wall -- the timeline now lives on the home page."""
-        blocked = self._wall_gate()
-        if blocked is not None:
-            return blocked
+        """GET /wall -- the timeline now lives on the home page.
+
+        The redirect costs nothing, so it does not spend the client's
+        rate budget: following it must not turn into a 429 from "/".
+        """
+        if not self._wall_ready():
+            self._send_json(404, {"error": "not found"})
+            return 404
         self.send_response(302)
         self.send_header("Location", "/#timeline")
         self.send_header("Content-Length", "0")

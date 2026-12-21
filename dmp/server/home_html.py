@@ -24,6 +24,7 @@ from dmp.server.wall_store import WallRow
 APP_URL = "https://github.com/oscarvalenzuelab/dnsmesh-app/releases/latest"
 DOCS_URL = "https://ovalenzuela.com/DNSMeshProtocol/"
 SOURCE_URL = "https://github.com/oscarvalenzuelab/DNSMeshProtocol"
+HEARTBEAT_GUIDE_URL = "https://ovalenzuela.com/DNSMeshProtocol/deployment/heartbeat"
 
 # Registration modes the Join box knows how to describe.
 JOIN_TSIG = "tsig"
@@ -122,7 +123,15 @@ def _post_html(row: WallRow, *, zone: str, now: int) -> str:
     )
 
 
-def _who_can_post(policy: WallPolicy) -> str:
+def _can_post_at_all(wall: WallView) -> bool:
+    # Without a served zone the node refuses every wall write.
+    return bool(wall.zone) and wall.policy.posting != "nobody"
+
+
+def _who_can_post(wall: WallView) -> str:
+    policy = wall.policy
+    if not wall.zone:
+        return "Nobody (this node has no wall zone set)"
     if policy.posting == "everyone":
         return "Anyone registered here"
     if policy.posting == "list":
@@ -131,11 +140,12 @@ def _who_can_post(policy: WallPolicy) -> str:
 
 
 def _kept_for(seconds: int) -> str:
-    if seconds >= 86400:
-        days = seconds // 86400
-        return f"{days} day" if days == 1 else f"{days} days"
-    hours = max(1, seconds // 3600)
-    return f"{hours} hour" if hours == 1 else f"{hours} hours"
+    """The retention period, exactly: the largest unit that divides it."""
+    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
+        if seconds >= size and seconds % size == 0:
+            n = seconds // size
+            return f"{n} {unit}" if n == 1 else f"{n} {unit}s"
+    return f"{seconds} second" if seconds == 1 else f"{seconds} seconds"
 
 
 def _facts_html(page: HomePage) -> str:
@@ -144,7 +154,7 @@ def _facts_html(page: HomePage) -> str:
         facts.append(("Zone", f"<code>{_esc(page.zone)}</code>"))
     if page.wall is not None:
         p = page.wall.policy
-        facts.append(("Who can post", _esc(_who_can_post(p))))
+        facts.append(("Who can post", _esc(_who_can_post(page.wall))))
         facts.append(("Post length", f"Up to {p.max_chars} characters"))
         facts.append(("Daily limit", f"{p.daily_limit} posts per person"))
         facts.append(("Posts kept", _esc(_kept_for(p.max_age_seconds))))
@@ -206,10 +216,12 @@ def _timeline_html(page: HomePage) -> str:
             "Try again in a minute.</p>"
         )
     elif not wall.rows:
-        listing = (
-            '<p class="empty">No posts yet. Be the first: '
-            "post from the DNS Mesh app.</p>"
+        invite = (
+            " Be the first: post from the DNS Mesh app."
+            if _can_post_at_all(wall)
+            else ""
         )
+        listing = f'<p class="empty">No posts yet.{invite}</p>'
     else:
         listing = "".join(
             _post_html(r, zone=wall.zone, now=page.now) for r in wall.rows
@@ -229,7 +241,7 @@ def _post_box_html(page: HomePage) -> str:
     wall = page.wall
     if wall is None:
         return ""
-    if wall.policy.posting == "nobody":
+    if not _can_post_at_all(wall):
         say = "Posting is turned off on this node. You still see posts from its peers."
     elif wall.policy.posting == "list":
         say = "Only people the operator chose can post here. Posts are written from the DNS Mesh app."
@@ -280,8 +292,9 @@ def _join_html(page: HomePage) -> str:
         )
     elif mode == JOIN_LEGACY:
         body = (
-            "<p>This node uses one operator token for writes. "
-            "Ask the operator for access.</p>"
+            "<p>This node uses one operator token for its own HTTP writes. "
+            "Protocol writes go through DNS UPDATE with per-user keys, which "
+            "this node does not hand out yet. Ask the operator for access.</p>"
         )
     else:
         body = (
@@ -319,20 +332,21 @@ def _developers_html(page: HomePage) -> str:
             "<pre>DMP_HEARTBEAT_ENABLED=1\n"
             "DMP_HEARTBEAT_SELF_ENDPOINT=https://your-public-host\n"
             "DMP_HEARTBEAT_OPERATOR_KEY_PATH=/path/to/operator-ed25519.hex</pre>"
+            f'<p>See the <a href="{HEARTBEAT_GUIDE_URL}">heartbeat guide</a>.</p>'
             "</details>"
         )
     else:
         table_rows = "".join(_row_html(r, now=page.now) for r in page.peers)
-        key = (
-            f"<p>Operator key <code>{_esc(page.operator_spk_hex)}</code></p>"
-            if page.operator_spk_hex
-            else ""
-        )
         parts.append(
-            "<details><summary>Operator key and peers table</summary>"
-            f"{key}<table><thead><tr><th>Endpoint</th><th>Operator key</th>"
+            "<details><summary>Peers table</summary>"
+            "<table><thead><tr><th>Endpoint</th><th>Operator key</th>"
             "<th>Version</th><th>Last heard</th><th>Sources</th></tr></thead>"
             f"<tbody>{table_rows}</tbody></table></details>"
+        )
+    if page.operator_spk_hex:
+        parts.append(
+            "<details><summary>Operator key</summary>"
+            f"<p><code>{_esc(page.operator_spk_hex)}</code></p></details>"
         )
     return (
         '<div class="box" id="developers"><h2>For developers</h2>'
