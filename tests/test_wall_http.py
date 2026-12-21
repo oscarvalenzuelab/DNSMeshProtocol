@@ -212,7 +212,7 @@ def test_policy_refuses_everyone_without_a_zone(tmp_path):
         assert d["allowed"] is False
         assert d["remaining"] == 0
         page = requests.get(_base(api) + "/", timeout=5).text
-        assert "<dt>Zone</dt>" not in page
+        assert "Posting is turned off on this node" in page
         assert "<code></code>" not in page
     finally:
         api.stop()
@@ -326,20 +326,11 @@ def test_home_page_empty_and_unreadable_feeds_differ():
 def test_home_page_describes_the_posting_policy():
     nobody = _home([], policy=WallPolicy(posting="nobody"))
     assert "Posting is turned off on this node" in nobody
-    assert "Nobody (posts from other nodes still show)" in nobody
     assert "Be the first" not in nobody
     assert "Be the first" in _home([])
     no_zone = _home([], zone="")
-    assert "Nobody (this node has no wall zone set)" in no_zone
     assert "Posting is turned off on this node" in no_zone
     assert "Be the first" not in no_zone
-    assert "<dd>90 minutes</dd>" in _home([], policy=WallPolicy(max_age_seconds=5400))
-    custom = _home(
-        [], policy=WallPolicy(max_chars=100, daily_limit=5, max_age_seconds=7200)
-    )
-    assert "Up to 100 characters" in custom
-    assert "5 posts per person" in custom
-    assert "<dd>2 hours</dd>" in custom
 
 
 def test_wall_routes_429_when_the_limiter_refuses(tmp_path):
@@ -442,3 +433,11 @@ def test_wall_404_is_still_rate_limited():
         assert r.status_code == 429
     finally:
         api.stop()
+
+
+def test_home_page_has_no_about_boxes_and_about_links_out():
+    page = _home([])
+    assert "About DNS Mesh" not in page
+    assert "About this node" not in page
+    assert '<a href="https://dnsmeshprotocol.org/">About</a>' in page
+    assert 'href="#about"' not in page
