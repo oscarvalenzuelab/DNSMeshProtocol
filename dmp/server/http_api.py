@@ -523,307 +523,134 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
         return 500
 
     def _handle_wall_page(self) -> int:
-        blocked = self._wall_gate()
-        if blocked is not None:
-            return blocked
-        from dmp.server.wall_html import render_wall_page
+        """GET /wall -- the timeline now lives on the home page.
 
-        now = int(time.time())
-        try:
-            rows = self.server.wall_store.list_feed(now)
-        except Exception:
-            return self._wall_failed("/wall")
-        data = render_wall_page(rows, zone=self.server.wall_zone, now=now).encode(
-            "utf-8"
-        )
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header(
-            "Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"
-        )
-        self.send_header("Content-Length", str(len(data)))
+        The redirect itself does not spend the client's rate budget, so
+        following it costs one check (the one "/" makes), as the old page
+        did. The 404 for a node without a wall is still limited.
+        """
+        if not self._wall_ready():
+            if not self._check_rate_limit():
+                return 429
+            self._send_json(404, {"error": "not found"})
+            return 404
+        self.send_response(302)
+        self.send_header("Location", "/#timeline")
+        self.send_header("Content-Length", "0")
         self.end_headers()
-        self.wfile.write(data)
-        return 200
+        return 302
 
     def _handle_root(self) -> int:
-        """GET /  -- friendly landing page.
+        """GET /  -- the node's home page.
 
-        First-time visitors who hit https://<node>/ shouldn't see a
-        404. They should see (a) that the node is up, (b) what the
-        node is, (c) where to look for peers if the operator opted
-        into the discovery layer. The page degrades gracefully when
-        heartbeat is disabled — it tells the operator how to enable
-        it instead of leaving the page empty.
+        What DNS Mesh is, this node's settings, the peers it hears, the
+        public timeline, and how to join. Drawn by ``home_html``; this
+        method only gathers the facts.
         """
-        import html as _html
+        from urllib.parse import urlsplit as _urlsplit
 
-        store = self.server.store
+        import dmp
+        from dmp.server.home_html import (
+            JOIN_LEGACY,
+            JOIN_MULTI,
+            JOIN_NO_UPDATE,
+            JOIN_OPEN,
+            JOIN_TSIG,
+            HomePage,
+            WallView,
+            render_home,
+        )
+
+        wall_on = self._wall_ready()
+        # Reading the feed costs a database query, so the page is under
+        # the same per-client budget the old /wall page was.
+        if wall_on and not self._check_rate_limit():
+            return 429
+
+        now = int(time.time())
         record_count: Optional[int] = None
-        getter = getattr(store, "record_count", None)
+        getter = getattr(self.server.store, "record_count", None)
         if callable(getter):
             try:
                 record_count = getter()
             except Exception:
                 record_count = None
 
-        heartbeat_on = self._heartbeat_enabled()
         self_endpoint = getattr(self.server, "heartbeat_self_endpoint", None) or ""
         self_spk_hex = getattr(self.server, "heartbeat_self_spk_hex", None) or ""
-
-        # Identity block: show heartbeat self_endpoint when set, fall
-        # back to the Host: header so visitors hitting this from a
-        # browser at least see the address they came in on.
         host_header = self.headers.get("Host", "") or ""
         identity = self_endpoint or (
             f"https://{host_header}" if host_header else "this node"
         )
-
-        # Discovery block: a real peer table if heartbeat is on, an
-        # operator-facing hint if it isn't.
-        if heartbeat_on:
-            from dmp.server.heartbeat_html import _row_html as _hb_row_html
-
-            directory_rows = self._directory_rows()
-            now = int(__import__("time").time())
-            peer_rows = "\n".join(_hb_row_html(r, now=now) for r in directory_rows)
-            if not peer_rows:
-                # Should be unreachable when heartbeat_on (the synthetic
-                # self row guarantees at least one entry), but be defensive.
-                peer_rows = (
-                    '<tr><td colspan="5">(no peers heard yet — '
-                    "this node has not seen any heartbeats)</td></tr>"
-                )
-            discovery_block = (
-                f"<h2>Recent peers ({len(directory_rows)})</h2>"
-                "<table>"
-                "<thead><tr>"
-                "<th>Endpoint</th><th>Operator pubkey</th><th>Version</th>"
-                "<th>Last heard</th><th>Sources</th>"
-                "</tr></thead>"
-                f"<tbody>{peer_rows}</tbody>"
-                "</table>"
-                "<p><small>Raw discovery is DNS-only as of M9: "
-                "<code>dig @&lt;node&gt; _dnsmesh-heartbeat.&lt;zone&gt; TXT</code>"
-                " or <code>_dnsmesh-seen.&lt;zone&gt;</code>.</small></p>"
-            )
-        else:
-            discovery_block = (
-                "<h2>Discovery</h2>"
-                "<p>Discovery is <strong>off</strong> on this node. To make "
-                "this node discoverable and to surface peers it has heard "
-                "from, the operator can set the following env vars and "
-                "restart the service:</p>"
-                "<pre>DMP_HEARTBEAT_ENABLED=1\n"
-                "DMP_HEARTBEAT_SELF_ENDPOINT=https://your-public-host\n"
-                "DMP_HEARTBEAT_OPERATOR_KEY_PATH=/path/to/operator-ed25519.hex</pre>"
-                "<p><small>See the "
-                '<a href="https://ovalenzuela.com/DNSMeshProtocol/deployment/heartbeat">'
-                "heartbeat deployment guide</a> "
-                "for a full walkthrough.</small></p>"
-            )
-
-        wall_line = (
-            '<li><strong>Wall:</strong> <a href="/wall">Public wall</a></li>\n'
-            if self._wall_ready()
-            else ""
-        )
-        records_line = (
-            f"<li><strong>Records served:</strong> {record_count}</li>"
-            if record_count is not None
-            else ""
-        )
-        spk_line = (
-            f"<li><strong>Operator pubkey:</strong> "
-            f"<code>{_html.escape(self_spk_hex)}</code></li>"
-            if self_spk_hex
-            else ""
-        )
-
-        # Registration block: tell visitors whether they can self-register
-        # for a publish token, need an operator-issued token, or are
-        # looking at an open / dev-mode node.
-        auth_mode = getattr(self.server, "auth_mode", None) or "open"
-        reg_cfg = getattr(self.server, "registration_config", None)
-        reg_self_service = self._registration_enabled()
+        # Bare host for the commands on the page: the CLI adds https://
+        # itself, and a pasted https:// once produced https://https://.
         reg_endpoint = self_endpoint or (
             f"https://{host_header}" if host_header else "https://<this-host>"
         )
-        # Bare hostname for the CLI quick-start example. From 0.4.2 the
-        # CLI auto-prepends https:// to bare hostnames; showing
-        # `https://dnsmesh.io` in the example caused users to copy-paste
-        # `--node https://dnsmesh.io` which earlier versions concatenated
-        # to `https://https://dnsmesh.io` and failed name resolution.
-        # Operator-reported regression on dnsmesh.io's own landing page.
         try:
-            from urllib.parse import urlsplit as _urlsplit
+            host = _urlsplit(reg_endpoint).hostname or ""
+        except ValueError:
+            host = ""
+        if not host:
+            host = reg_endpoint.replace("https://", "").replace("http://", "")
 
-            _parts = _urlsplit(reg_endpoint)
-            reg_host = _parts.hostname or reg_endpoint.replace("https://", "").replace(
-                "http://", ""
-            )
-        except Exception:
-            reg_host = reg_endpoint.replace("https://", "").replace("http://", "")
-
-        # M9: surface DNS-only protocol identity. The node speaks DNS
-        # both directions — heartbeat at _dnsmesh-heartbeat.<zone>, the
-        # seen-graph at _dnsmesh-seen.<zone>, record writes via DNS
-        # UPDATE under per-user TSIG keys minted at /v1/registration/
-        # tsig-confirm. The HTTP landing page exists for human
-        # operators / curious visitors, not as a protocol surface.
         served_zone = (
             (getattr(self.server, "claim_provider_zone", "") or "")
             .strip()
             .lower()
             .rstrip(".")
         )
-        zone_html = served_zone or "&lt;zone&gt;"
-        dns_publishes_block = (
-            "<h2>What this node publishes via DNS</h2>"
-            "<p>Inter-node coordination (M9) is DNS-only. Try these "
-            "from any resolver:</p>"
-            "<pre>"
-            f"dig @{_html.escape(reg_host)} _dnsmesh-heartbeat.{zone_html} TXT +short\n"
-            f"dig @{_html.escape(reg_host)} _dnsmesh-seen.{zone_html} TXT +short"
-            "</pre>"
-            "<p><small>Each TXT value is a signed "
-            "<code>HeartbeatRecord</code> wire. Verify locally with "
-            "<code>dnsmesh peers "
-            + _html.escape(served_zone or reg_host)
-            + "</code>.</small></p>"
-        )
-        dns_update_enabled = bool(getattr(self.server, "tsig_keystore", None))
-        if reg_self_service and dns_update_enabled:
-            allowlist = reg_cfg.allowlist if reg_cfg else ()
-            if allowlist:
-                allow_html = (
-                    "<p><small>Subjects must be in the operator's allowlist: "
-                    + ", ".join(f"<code>{_html.escape(d)}</code>" for d in allowlist)
-                    + ".</small></p>"
+        wall_zone = (getattr(self.server, "wall_zone", "") or "").strip()
+
+        peers = self._directory_rows() if self._heartbeat_enabled() else None
+
+        wall = None
+        if wall_on:
+            try:
+                rows = self.server.wall_store.list_feed(now)
+            except Exception:
+                log.exception(
+                    "wall feed unreadable for /: remote=%s",
+                    self.client_address[0] or "-",
                 )
+                rows = None
+            wall = WallView(policy=self.server.wall_policy, zone=wall_zone, rows=rows)
+
+        auth_mode = getattr(self.server, "auth_mode", None) or "open"
+        reg_cfg = getattr(self.server, "registration_config", None)
+        if self._registration_enabled():
+            if getattr(self.server, "tsig_keystore", None):
+                join_mode = JOIN_TSIG
             else:
-                allow_html = (
-                    "<p><small>No subject allowlist — any "
-                    "<code>user@example.com</code> address can register.</small></p>"
-                )
-            expiry_days = int(reg_cfg.expires_in_seconds // 86400) if reg_cfg else 90
-            registration_block = (
-                "<h2>Registration (DNS UPDATE / TSIG)</h2>"
-                "<p>This node mints <strong>per-user TSIG keys</strong>. "
-                "One HTTPS hop to register, then every record write is "
-                "RFC 2136 DNS UPDATE under that key — no further HTTPS. "
-                f"(Default key lifetime: {expiry_days} days.)</p>"
-                "<p><small>Set a passphrase before <code>dnsmesh init</code>. "
-                "It derives your Ed25519 + X25519 keys via Argon2id and is "
-                "the only thing protecting your identity — losing it loses "
-                "the identity, no recovery. The CLI reads "
-                "<code>$DMP_PASSPHRASE</code> first, then the file at "
-                "<code>passphrase_file</code> in your config, then prompts "
-                "interactively.</small></p>"
-                f"<pre>pipx install dnsmesh\n"
-                f"read -rs DMP_PASSPHRASE       # silent prompt, not in shell history\n"
-                f"export DMP_PASSPHRASE\n"
-                f"dnsmesh init alice@&lt;your-zone&gt; --endpoint {_html.escape(reg_host)}\n"
-                f"dnsmesh tsig register --node {_html.escape(reg_host)}\n"
-                f"dnsmesh identity publish</pre>" + allow_html
-            )
-        elif reg_self_service:
-            registration_block = (
-                "<h2>Registration</h2>"
-                "<p>Self-service registration is enabled, but the operator "
-                "has not turned on DNS UPDATE writes "
-                "(<code>DMP_DNS_UPDATE_ENABLED=1</code>) yet. Once enabled, "
-                f"<code>dnsmesh tsig register --node {_html.escape(reg_host)}</code> "
-                "will mint a per-user TSIG key.</p>"
-            )
+                join_mode = JOIN_NO_UPDATE
         elif auth_mode == "multi-tenant":
-            registration_block = (
-                "<h2>Registration</h2>"
-                "<p>This node uses per-user credentials but self-service "
-                "registration is currently <strong>disabled</strong>. "
-                "Operators issue keys on request — contact the operator of "
-                f"<code>{_html.escape(reg_endpoint)}</code>.</p>"
-            )
+            join_mode = JOIN_MULTI
         elif auth_mode == "legacy":
-            registration_block = (
-                "<h2>Registration</h2>"
-                "<p>This node is in <strong>legacy</strong> auth mode: a single "
-                "operator bearer token gates writes. Contact the operator "
-                "to request access. Note that M9 protocol writes prefer "
-                "DNS UPDATE + TSIG; the legacy HTTP path remains for "
-                "operator-side records only.</p>"
-            )
+            join_mode = JOIN_LEGACY
         else:
-            registration_block = (
-                "<h2>Registration</h2>"
-                "<p>This node is in <strong>open</strong> mode and accepts "
-                "unauthenticated writes. Operators should set "
-                "<code>DMP_AUTH_MODE=multi-tenant</code> + "
-                "<code>DMP_DNS_UPDATE_ENABLED=1</code> + "
-                "<code>DMP_REGISTRATION_ENABLED=1</code> before exposing "
-                "the node to the public internet. See the "
-                '<a href="https://ovalenzuela.com/DNSMeshProtocol/deployment/multi-tenant">'
-                "multi-tenant deployment guide</a>.</p>"
-            )
+            join_mode = JOIN_OPEN
 
-        body = f"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<title>{_html.escape(identity)} — dnsmesh-node</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-body {{ font: 14px/1.5 system-ui, sans-serif; max-width: 960px; margin: 2em auto; padding: 0 1em; color: #1f2328; }}
-h1 {{ margin-bottom: 0.2em; }}
-h1 small {{ font: normal 14px/1 system-ui, sans-serif; color: #59636e; }}
-h2 {{ margin-top: 2em; border-bottom: 1px solid #d1d9e0; padding-bottom: 0.3em; }}
-table {{ border-collapse: collapse; width: 100%; margin-top: 0.6em; }}
-th, td {{ border: 1px solid #ccc; padding: 0.4em 0.6em; text-align: left; }}
-th {{ background: #f5f5f5; }}
-td.fresh {{ color: #0a0; }}
-td.stale {{ color: #a60; }}
-small {{ color: #59636e; }}
-code {{ font: 12px/1 ui-monospace, Menlo, Consolas, monospace; word-break: break-all; }}
-ul {{ padding-left: 1.2em; }}
-pre {{ background: #f6f8fa; border: 1px solid #d1d9e0; padding: 0.6em 0.8em; border-radius: 4px; overflow-x: auto; }}
-.status {{ display: inline-block; padding: 0.1em 0.6em; background: #e6ffec; color: #1a7f37; border-radius: 4px; font-size: 12px; }}
-</style>
-</head>
-<body>
-<h1>{_html.escape(identity)} <small>dnsmesh-node</small></h1>
-<p><span class="status">healthy</span></p>
-
-<h2>About this node</h2>
-<ul>
-<li><strong>Endpoint:</strong> <code>{_html.escape(identity)}</code></li>
-{records_line}
-{spk_line}
-<li><strong>API:</strong> <a href="/health">/health</a> &middot; <a href="/stats">/stats</a></li>
-{wall_line}</ul>
-
-{registration_block}
-
-{dns_publishes_block}
-
-{discovery_block}
-
-<h2>About DNS Mesh Protocol</h2>
-<p>Federated end-to-end encrypted messaging delivered over DNS. Identity = DNS name.
-No central directory, no phone numbers, no servers to trust. As of M9
-the protocol speaks DNS both directions — reads via TXT queries,
-writes via RFC 2136 UPDATE under per-user TSIG keys. The only
-HTTPS exchange is the one-time TSIG-key registration step.</p>
-<ul>
-<li><a href="https://ovalenzuela.com/DNSMeshProtocol/">Documentation</a></li>
-<li><a href="https://github.com/oscarvalenzuelab/DNSMeshProtocol">Source on GitHub</a></li>
-<li><a href="https://pypi.org/project/dnsmesh/">Python client (<code>pipx install dnsmesh</code>)</a></li>
-</ul>
-</body>
-</html>
-"""
-        data = body.encode("utf-8")
+        page = HomePage(
+            identity=identity,
+            host=host,
+            zone=served_zone or wall_zone.lower().rstrip("."),
+            version=dmp.__version__,
+            now=now,
+            record_count=record_count,
+            operator_spk_hex=self_spk_hex,
+            self_endpoint=self_endpoint,
+            peers=peers,
+            wall=wall,
+            join_mode=join_mode,
+            join_allowlist=tuple(reg_cfg.allowlist) if reg_cfg else (),
+            join_key_days=int(reg_cfg.expires_in_seconds // 86400) if reg_cfg else 90,
+        )
+        data = render_home(page).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header(
+            "Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'"
+        )
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "public, max-age=30")
         self.end_headers()
