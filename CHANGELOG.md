@@ -7,6 +7,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-21 — Node home page
+
+### Changed
+- The node home page now shows the public timeline, like a social feed: what DNS Mesh is and this node's wall settings at the top, then the peers it hears, then posts newest first. Joining and developer details sit in a side panel. `/wall` redirects to `/#timeline` (#251).
+
+### Fixed
+- Peer addresses on the home page only become links when they are http(s) addresses, and a malformed one no longer breaks the page (#251).
+
 ## [0.9.0] — 2026-12-20 — Public walls
 
 People registered on a node can post short signed public text to its wall.
