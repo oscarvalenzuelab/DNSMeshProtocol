@@ -83,10 +83,10 @@ def test_wall_policy_without_user(wall_api):
         assert d["remaining"] is None
 
 
-def test_wall_page_escapes_text(wall_api):
+def test_home_page_escapes_text(wall_api):
     api, wall = wall_api
     _add(wall, 1, "alice", '<script>alert(1)</script> & "q"', int(time.time()))
-    r = requests.get(_base(api) + "/wall", timeout=5)
+    r = requests.get(_base(api) + "/", timeout=5)
     assert r.status_code == 200
     assert r.headers["Content-Type"] == "text/html; charset=utf-8"
     assert (
@@ -98,20 +98,36 @@ def test_wall_page_escapes_text(wall_api):
     assert "&amp;" in r.text and "&quot;q&quot;" in r.text
 
 
-def test_wall_page_escapes_author_and_origin():
-    from dmp.server.wall_html import render_wall_page
+def _home(rows, *, zone=ZONE, peers=None, policy=None, self_endpoint=""):
+    from dmp.server.home_html import HomePage, WallView, render_home
+
+    return render_home(
+        HomePage(
+            identity="https://node.example",
+            host="node.example",
+            zone=zone,
+            version="9.9.9",
+            now=1000,
+            self_endpoint=self_endpoint,
+            peers=peers,
+            wall=WallView(policy=policy or WallPolicy(), zone=zone, rows=rows),
+        )
+    )
+
+
+def test_home_page_escapes_author_and_origin():
     from dmp.server.wall_store import WallRow
 
     row = WallRow("ab", "<b>x</b>@z", "<i>o</i>", 1, "t", "w", False)
-    page = render_wall_page([row], zone="<z>", now=10)
+    page = _home([row], zone="<z>")
     assert "<b>x" not in page and "<i>o" not in page and "<z>" not in page
     assert "&lt;b&gt;x" in page
 
 
-def test_wall_page_keeps_line_breaks(wall_api):
+def test_home_page_keeps_line_breaks(wall_api):
     api, wall = wall_api
     _add(wall, 1, "alice", "a\nb", int(time.time()))
-    r = requests.get(_base(api) + "/wall", timeout=5)
+    r = requests.get(_base(api) + "/", timeout=5)
     assert "a<br>b" in r.text
 
 
@@ -127,21 +143,38 @@ def test_wall_routes_404_without_store():
         api.stop()
 
 
-def test_root_links_to_wall(wall_api):
-    api, _ = wall_api
+def test_root_shows_the_timeline(wall_api):
+    api, wall = wall_api
+    now = int(time.time())
+    _add(wall, 1, "alice", "older post", now - 100)
+    _add(wall, 2, "bob", "newer post", now - 10)
     r = requests.get(_base(api) + "/", timeout=5)
-    assert 'href="/wall"' in r.text and "Public wall" in r.text
+    assert r.status_code == 200
+    assert 'href="#timeline"' in r.text
+    assert r.text.index("newer post") < r.text.index("older post")
+    assert f'<strong>bob</strong> <span class="h">@{ZONE}</span>' in r.text
+    assert "does not host a public wall" not in r.text
 
 
-def test_root_page_without_wall_has_no_stray_blank_line():
+def test_wall_page_moved_to_the_home_page(wall_api):
+    api, _ = wall_api
+    r = requests.get(_base(api) + "/wall", timeout=5, allow_redirects=False)
+    assert r.status_code == 302
+    assert r.headers["Location"] == "/#timeline"
+
+
+def test_root_page_without_wall():
     api = DMPHttpApi(InMemoryDNSStore(), host="127.0.0.1", port=_free_port())
     api.start()
     try:
         r = requests.get(_base(api) + "/", timeout=5)
     finally:
         api.stop()
-    assert "wall" not in r.text.lower()
-    assert "/stats</a></li>\n</ul>" in r.text
+    assert r.status_code == 200
+    assert "does not host a public wall" in r.text
+    assert 'href="#timeline"' not in r.text
+    assert 'href="/v1/wall"' not in r.text
+    assert "Want to post?" not in r.text
 
 
 def test_root_hides_wall_link_without_policy(tmp_path):
@@ -156,7 +189,7 @@ def test_root_hides_wall_link_without_policy(tmp_path):
     api.start()
     try:
         r = requests.get(_base(api) + "/", timeout=5)
-        assert 'href="/wall"' not in r.text
+        assert "does not host a public wall" in r.text
         assert requests.get(_base(api) + "/wall", timeout=5).status_code == 404
     finally:
         api.stop()
@@ -178,11 +211,9 @@ def test_policy_refuses_everyone_without_a_zone(tmp_path):
         d = requests.get(_base(api) + "/v1/wall/policy?user=alice", timeout=5).json()
         assert d["allowed"] is False
         assert d["remaining"] == 0
-        page = requests.get(_base(api) + "/wall", timeout=5).text
-        assert "Public wall \u2014 <" not in page
-        assert (
-            "Public wall \u2014</" not in page and "Public wall \u2014 </" not in page
-        )
+        page = requests.get(_base(api) + "/", timeout=5).text
+        assert "<dt>Zone</dt>" not in page
+        assert "<code></code>" not in page
     finally:
         api.stop()
         wall.close()
@@ -196,11 +227,16 @@ def test_wall_routes_return_500_when_the_store_fails(wall_api, monkeypatch, capl
 
     monkeypatch.setattr(wall, "list_feed", boom)
     monkeypatch.setattr(wall, "count_local_since", boom)
-    for p in ("/v1/wall", "/wall", "/v1/wall/policy?user=alice"):
+    for p in ("/v1/wall", "/v1/wall/policy?user=alice"):
         r = requests.get(_base(api) + p, timeout=5)
         assert r.status_code == 500, p
         assert r.json() == {"error": "internal error"}
         assert "disk gone" not in r.text
+    home = requests.get(_base(api) + "/", timeout=5)
+    assert home.status_code == 200
+    assert "could not be loaded just now" in home.text
+    assert "No posts yet" not in home.text
+    assert "disk gone" not in home.text
     logged = [
         rec
         for rec in caplog.records
@@ -208,24 +244,91 @@ def test_wall_routes_return_500_when_the_store_fails(wall_api, monkeypatch, capl
         and rec.exc_info
         and "wall 500" in rec.getMessage()
     ]
-    assert len(logged) == 3
+    assert len(logged) == 2
     assert all("disk gone" in str(rec.exc_info[1]) for rec in logged)
+    home_logged = [
+        rec
+        for rec in caplog.records
+        if rec.exc_info and "wall feed unreadable for /" in rec.getMessage()
+    ]
+    assert len(home_logged) == 1
 
 
-def test_wall_page_renderer_escapes_every_field():
-    from dmp.server.wall_html import render_wall_page
+def test_home_page_renderer_escapes_every_field():
+    from dmp.server.heartbeat_html import DirectoryRow
     from dmp.server.wall_store import WallRow
 
     nasty = "<script>x</script>\"'&"
-    row = WallRow("ab", f"{nasty}@z", nasty, 1, nasty, "w", False)
-    page = render_wall_page([row], zone=nasty, now=10)
     esc = "&lt;script&gt;x&lt;/script&gt;&quot;&#x27;&amp;"
+    row = WallRow("ab", f"{nasty}@{nasty}", nasty, 1, nasty, "w", False)
+    peer = DirectoryRow(
+        endpoint=f"https://p.example/{nasty}",
+        operator_spk_hex=nasty,
+        version=nasty,
+        ts=990,
+    )
+    page = _home([row], zone="z.example", peers=[peer])
     assert "<script>" not in page
-    assert page.count(esc) >= 4  # author, origin, text, zone (title + h1 add more)
-    assert f"<strong>{esc}@z</strong>" in page
-    assert f"<small>via {esc}</small>" in page
+    assert f"<strong>{esc}</strong>" in page
+    assert f'<span class="h">@{esc}</span>' in page
+    assert f'<div class="via">via {esc}</div>' in page
     assert f'<div class="text">{esc}</div>' in page
-    assert f"<h1>Public wall \u2014 {esc}</h1>" in page
+    assert f'href="https://p.example/{esc}"' in page
+
+
+def test_home_page_says_via_only_for_other_nodes():
+    from dmp.server.wall_store import WallRow
+
+    own = WallRow("a", f"alice@{ZONE}", ZONE, 990, "mine", "w", True)
+    other = WallRow("b", "bob@peer.example", "peer.example", 980, "theirs", "w", False)
+    page = _home([own, other])
+    assert page.count('<div class="via">') == 1
+    assert '<div class="via">via peer.example</div>' in page
+
+
+def test_home_page_peers_skip_self_and_unsafe_links():
+    from dmp.server.heartbeat_html import DirectoryRow
+
+    me = DirectoryRow(
+        endpoint="https://node.example", operator_spk_hex="aa", version="1", ts=999
+    )
+    good = DirectoryRow(
+        endpoint="https://peer.example", operator_spk_hex="bb", version="1", ts=900
+    )
+    bad = DirectoryRow(
+        endpoint="javascript:alert(1)", operator_spk_hex="cc", version="1", ts=900
+    )
+    broken = DirectoryRow(
+        endpoint="http://[::1", operator_spk_hex="dd", version="1", ts=900
+    )
+    page = _home(
+        [], peers=[me, good, bad, broken], self_endpoint="https://node.example"
+    )
+    strip = page.split('aria-label="Peers"', 1)[1].split("</section>", 1)[0]
+    assert "node.example" not in strip.replace("peer.example", "")
+    assert '<a class="peer" href="https://peer.example">' in strip
+    assert 'href="javascript' not in page
+    assert strip.count('<span class="peer">') == 2
+    assert 'href="http://[::1"' not in page
+
+
+def test_home_page_empty_and_unreadable_feeds_differ():
+    empty = _home([])
+    broken = _home(None)
+    assert "No posts yet" in empty and "could not be loaded" not in empty
+    assert "could not be loaded" in broken and "No posts yet" not in broken
+
+
+def test_home_page_describes_the_posting_policy():
+    nobody = _home([], policy=WallPolicy(posting="nobody"))
+    assert "Posting is turned off on this node" in nobody
+    assert "Nobody (posts from other nodes still show)" in nobody
+    custom = _home(
+        [], policy=WallPolicy(max_chars=100, daily_limit=5, max_age_seconds=7200)
+    )
+    assert "Up to 100 characters" in custom
+    assert "5 posts per person" in custom
+    assert "<dd>2 hours</dd>" in custom
 
 
 def test_wall_routes_429_when_the_limiter_refuses(tmp_path):
@@ -247,7 +350,7 @@ def test_wall_routes_429_when_the_limiter_refuses(tmp_path):
     api.rate_limiter = _Refuse()
     api.start()
     try:
-        for p in ("/v1/wall", "/v1/wall/policy", "/wall"):
+        for p in ("/v1/wall", "/v1/wall/policy", "/wall", "/"):
             r = requests.get(_base(api) + p, timeout=5)
             assert r.status_code == 429, p
             assert r.json() == {"error": "rate limit exceeded"}

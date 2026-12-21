@@ -12,6 +12,7 @@ import html as _html
 import time
 from dataclasses import dataclass
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 
 @dataclass(frozen=True)
@@ -86,12 +87,26 @@ def _short_spk(spk_hex: str) -> str:
     return spk_hex
 
 
+def is_web_url(endpoint: str) -> bool:
+    """True for an http(s) address. A malformed one is not, rather than an error."""
+    try:
+        return urlsplit(endpoint).scheme in ("http", "https")
+    except ValueError:
+        return False
+
+
 def _row_html(row: DirectoryRow, *, now: int) -> str:
     age = max(0, now - row.ts)
     cls = "fresh" if age < 3600 else "stale"
     endpoint_e = _html.escape(row.endpoint, quote=True)
+    # The endpoint comes from a peer's signed heartbeat, so it is the
+    # peer's word. Only web addresses become links.
+    if is_web_url(row.endpoint):
+        cell = f'<a href="{endpoint_e}">{_html.escape(row.endpoint)}</a>'
+    else:
+        cell = _html.escape(row.endpoint)
     return (
-        f'<tr><td><a href="{endpoint_e}">{_html.escape(row.endpoint)}</a></td>'
+        f"<tr><td>{cell}</td>"
         f"<td><code>{_html.escape(_short_spk(row.operator_spk_hex))}</code></td>"
         f"<td>{_html.escape(row.version or '-')}</td>"
         f'<td class="{cls}">{_format_age(age)}</td>'
