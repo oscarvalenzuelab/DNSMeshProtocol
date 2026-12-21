@@ -7,6 +7,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.2] — 2026-12-21 — Simpler home page
+
+### Changed
+- The node home page no longer has the "About DNS Mesh" and "About this node" boxes; it opens on the peers and the timeline. "About" in the top bar links to https://dnsmeshprotocol.org/.
+
 ## [0.9.1] — 2026-12-21 — Node home page
 
 ### Changed

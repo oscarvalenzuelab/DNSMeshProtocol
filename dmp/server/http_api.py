@@ -568,14 +568,6 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
             return 429
 
         now = int(time.time())
-        record_count: Optional[int] = None
-        getter = getattr(self.server.store, "record_count", None)
-        if callable(getter):
-            try:
-                record_count = getter()
-            except Exception:
-                record_count = None
-
         self_endpoint = getattr(self.server, "heartbeat_self_endpoint", None) or ""
         self_spk_hex = getattr(self.server, "heartbeat_self_spk_hex", None) or ""
         host_header = self.headers.get("Host", "") or ""
@@ -636,7 +628,6 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
             zone=served_zone or wall_zone.lower().rstrip("."),
             version=dmp.__version__,
             now=now,
-            record_count=record_count,
             operator_spk_hex=self_spk_hex,
             self_endpoint=self_endpoint,
             peers=peers,

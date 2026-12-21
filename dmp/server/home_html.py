@@ -22,8 +22,7 @@ from dmp.server.wall_policy import WallPolicy
 from dmp.server.wall_store import WallRow
 
 APP_URL = "https://github.com/oscarvalenzuelab/dnsmesh-app/releases/latest"
-DOCS_URL = "https://ovalenzuela.com/DNSMeshProtocol/"
-SOURCE_URL = "https://github.com/oscarvalenzuelab/DNSMeshProtocol"
+ABOUT_URL = "https://dnsmeshprotocol.org/"
 HEARTBEAT_GUIDE_URL = "https://ovalenzuela.com/DNSMeshProtocol/deployment/heartbeat"
 
 # Registration modes the Join box knows how to describe.
@@ -60,7 +59,6 @@ class HomePage:
     zone: str
     version: str
     now: int
-    record_count: Optional[int] = None
     operator_spk_hex: str = ""
     self_endpoint: str = ""
     # None when discovery is off on this node.
@@ -126,43 +124,6 @@ def _post_html(row: WallRow, *, zone: str, now: int) -> str:
 def _can_post_at_all(wall: WallView) -> bool:
     # Without a served zone the node refuses every wall write.
     return bool(wall.zone) and wall.policy.posting != "nobody"
-
-
-def _who_can_post(wall: WallView) -> str:
-    policy = wall.policy
-    if not wall.zone:
-        return "Nobody (this node has no wall zone set)"
-    if policy.posting == "everyone":
-        return "Anyone registered here"
-    if policy.posting == "list":
-        return "People the operator chose"
-    return "Nobody (posts from other nodes still show)"
-
-
-def _kept_for(seconds: int) -> str:
-    """The retention period, exactly: the largest unit that divides it."""
-    for size, unit in ((86400, "day"), (3600, "hour"), (60, "minute")):
-        if seconds >= size and seconds % size == 0:
-            n = seconds // size
-            return f"{n} {unit}" if n == 1 else f"{n} {unit}s"
-    return f"{seconds} second" if seconds == 1 else f"{seconds} seconds"
-
-
-def _facts_html(page: HomePage) -> str:
-    facts = []
-    if page.zone:
-        facts.append(("Zone", f"<code>{_esc(page.zone)}</code>"))
-    if page.wall is not None:
-        p = page.wall.policy
-        facts.append(("Who can post", _esc(_who_can_post(page.wall))))
-        facts.append(("Post length", f"Up to {p.max_chars} characters"))
-        facts.append(("Daily limit", f"{p.daily_limit} posts per person"))
-        facts.append(("Posts kept", _esc(_kept_for(p.max_age_seconds))))
-    if page.record_count is not None:
-        facts.append(("Records served", _esc(page.record_count)))
-    facts.append(("Version", _esc(page.version)))
-    rows = "".join(f"<dt>{k}</dt><dd>{v}</dd>" for k, v in facts)
-    return f'<dl class="facts">{rows}</dl>'
 
 
 def _peer_label(endpoint: str) -> str:
@@ -367,13 +328,9 @@ code{overflow-wrap:anywhere}
 .brand{font-weight:700;font-size:18px;color:var(--ink)}.brand span{color:var(--accent)}
 .badge{font-size:12px;padding:.1em .6em;border-radius:99px;background:#e6ffec;color:var(--ok)}
 nav{margin-left:auto;display:flex;gap:1em;font-size:14px;flex-wrap:wrap}nav a{color:var(--muted)}
-.hero{max-width:1080px;margin:1.2em auto 0;padding:0 1em;display:grid;grid-template-columns:1.4fr 1fr;gap:1em}
 .box{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:1em 1.2em}
 .box h2{font-size:13px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin:0 0 .5em}
-.hero p{margin:.2em 0 .6em}
-.facts{display:grid;grid-template-columns:auto 1fr;gap:.2em .8em;font-size:14px;margin:0}
-.facts dt{color:var(--muted)}.facts dd{margin:0}
-.peers{max-width:1080px;margin:1em auto 0;padding:0 1em;display:flex;gap:.6em;align-items:center;flex-wrap:wrap;font-size:14px}
+.peers{max-width:1080px;margin:1.2em auto 0;padding:0 1em;display:flex;gap:.6em;align-items:center;flex-wrap:wrap;font-size:14px}
 .peers b{color:var(--muted);font-weight:600;margin-right:.3em}
 .peer{background:var(--card);border:1px solid var(--line);border-radius:99px;padding:.25em .8em;color:var(--ink)}
 .peer i{font-style:normal;color:var(--muted);font-size:12px;margin-left:.4em}
@@ -401,7 +358,7 @@ details p,.box>p{font-size:13.5px;color:var(--muted);margin:.4em 0}
 table{border-collapse:collapse;width:100%;font-size:12px;margin-top:.4em}
 th,td{border:1px solid var(--line);padding:.3em .4em;text-align:left;overflow-wrap:anywhere}
 td.fresh{color:var(--ok)}td.stale{color:#9a6700}
-@media (max-width:820px){.hero,.main{grid-template-columns:1fr}.side{position:static}nav{margin-left:0;width:100%}}
+@media (max-width:820px){.main{grid-template-columns:1fr}.side{position:static}nav{margin-left:0;width:100%}}
 """
 
 
@@ -413,7 +370,7 @@ def render_home(page: HomePage) -> str:
     nav += [
         '<a href="#join">Join this node</a>',
         '<a href="#developers">For developers</a>',
-        '<a href="#about">About</a>',
+        f'<a href="{ABOUT_URL}">About</a>',
     ]
     return (
         '<!doctype html>\n<html lang="en"><head><meta charset="utf-8">'
@@ -425,18 +382,6 @@ def render_home(page: HomePage) -> str:
         f"<span>{_esc(page.host)}</span>"
         f'<span class="badge">● online · {_esc(page.version)}</span>'
         f'<nav>{"".join(nav)}</nav></div></header>'
-        '<section class="hero">'
-        '<div class="box" id="about"><h2>About DNS Mesh</h2>'
-        "<p><strong>Private messages, carried over DNS.</strong> Your name is "
-        "your address, like <code>alice@example.com</code>. No phone number "
-        "and no central server: nodes like this one pass signed, end-to-end "
-        "encrypted messages to each other through DNS.</p>"
-        '<p class="small">The public timeline is the one thing that is '
-        "<em>not</em> private: short signed posts anyone can read. "
-        f'<a href="{SOURCE_URL}">Source</a> · <a href="{DOCS_URL}">Docs</a></p>'
-        "</div>"
-        f'<div class="box"><h2>About this node</h2>{_facts_html(page)}</div>'
-        "</section>"
         f"{_peers_html(page)}"
         '<div class="main">'
         f"{_timeline_html(page)}"
