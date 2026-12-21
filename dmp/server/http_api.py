@@ -525,10 +525,13 @@ class _DMPHttpHandler(BaseHTTPRequestHandler):
     def _handle_wall_page(self) -> int:
         """GET /wall -- the timeline now lives on the home page.
 
-        The redirect costs nothing, so it does not spend the client's
-        rate budget: following it must not turn into a 429 from "/".
+        The redirect itself does not spend the client's rate budget, so
+        following it costs one check (the one "/" makes), as the old page
+        did. The 404 for a node without a wall is still limited.
         """
         if not self._wall_ready():
+            if not self._check_rate_limit():
+                return 429
             self._send_json(404, {"error": "not found"})
             return 404
         self.send_response(302)

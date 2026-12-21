@@ -276,7 +276,8 @@ def test_home_page_renderer_escapes_every_field():
     assert f'<a class="peer" href="https://p.example/{esc}">' in page
     assert f'<td><a href="https://p.example/{esc}">' in page
     assert f"<td>{esc}</td>" in page  # the peer's version
-    assert "<td><code>&lt;script" in page  # its operator key, shortened
+    # its operator key, shortened to the first 8 and last 4 characters
+    assert "<td><code>&lt;script&gt;...&gt;&quot;&#x27;&amp;</code></td>" in page
 
 
 def test_home_page_says_via_only_for_other_nodes():
@@ -389,3 +390,55 @@ def test_home_page_shows_the_operator_key_without_discovery():
     assert "<code>ab12cd</code>" in page
     assert "Discovery is off on this node." in page
     assert "heartbeat guide" in page
+
+
+class _CountingLimiter:
+    enabled = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def allow(self, key, cost=1.0):
+        self.calls += 1
+        return True
+
+
+def test_following_wall_spends_one_rate_check(tmp_path):
+    wall = WallStore(str(tmp_path / "w.db"), max_age_seconds=86400, feed_size=100)
+    api = DMPHttpApi(
+        InMemoryDNSStore(),
+        host="127.0.0.1",
+        port=_free_port(),
+        wall_store=wall,
+        wall_policy=WallPolicy(),
+        wall_zone=ZONE,
+    )
+    limiter = _CountingLimiter()
+    api.rate_limiter = limiter
+    api.start()
+    try:
+        r = requests.get(_base(api) + "/wall", timeout=5, allow_redirects=False)
+        assert r.status_code == 302
+        assert limiter.calls == 0
+        assert requests.get(_base(api) + "/", timeout=5).status_code == 200
+        assert limiter.calls == 1
+    finally:
+        api.stop()
+        wall.close()
+
+
+def test_wall_404_is_still_rate_limited():
+    class _Refuse:
+        enabled = True
+
+        def allow(self, key, cost=1.0):
+            return False
+
+    api = DMPHttpApi(InMemoryDNSStore(), host="127.0.0.1", port=_free_port())
+    api.rate_limiter = _Refuse()
+    api.start()
+    try:
+        r = requests.get(_base(api) + "/wall", timeout=5, allow_redirects=False)
+        assert r.status_code == 429
+    finally:
+        api.stop()
