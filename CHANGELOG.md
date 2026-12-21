@@ -7,6 +7,36 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-20 — Public walls
+
+People registered on a node can post short signed public text to its wall.
+Every node shows the posts of the nodes it federates with, on a `/wall` page,
+at `/v1/wall`, and in the desktop app. Posts expire after a set time, the page
+keeps the newest ones, and an operator decides who may post: everyone, a list,
+or nobody. See [Public wall](docs/guide/public-wall.md).
+
+### Added
+
+- Public walls: signed wall posts written by DNS UPDATE under the author's own
+  name, a wall store with per-user daily limits and a block list, a worker that
+  reads other nodes' walls, and `/wall`, `/v1/wall` and `/v1/wall/policy`. New
+  nodes let everyone post; set `DMP_WALL_POSTING` to change that. #78, #246.
+
+### Fixed
+
+- The directory keeps federation edges and live seeds that are older than five
+  minutes, instead of dropping most of them. #231.
+- Cloudflare and Route53 publishing no longer overwrite other TXT values at the
+  same name, such as site verification or SPF. #65.
+- The CLI refuses a config file the Rust client owns instead of rewriting it,
+  and every command loads its config the same way. #233, #236.
+- `install.sh` refuses Ubuntu before 24.04 and Python before 3.11.
+
+### Security
+
+- Raised floors for cryptography, pyyaml and boto3, and recompiled the
+  lockfiles.
+
 ## [0.8.0] — 2026-12-17 — Nodes that update themselves
 
 A node can now install new releases by itself, and goes back to the old
