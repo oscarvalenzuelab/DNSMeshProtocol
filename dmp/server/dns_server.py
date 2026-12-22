@@ -653,7 +653,6 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 DEFAULT_UPDATE_MAX_VALUES_PER_NAME,
             )
         )
-        adds_per_owner: dict = {}
 
         # Codex round-17 P2: ``max_values_per_name`` must include
         # records ALREADY at this owner, not just the adds in the
@@ -663,7 +662,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         # existing count; backends that don't expose a query path
         # gracefully fall back to per-packet counting. We also check
         # the server's primary reader as a secondary source.
-        def _existing_count(owner_name: str) -> int:
+        def _existing_values(owner_name: str) -> List[str]:
             for src in (writer, getattr(self.server, "reader", None)):
                 if src is None:
                     continue
@@ -675,10 +674,67 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 except Exception:
                     continue
                 if values is not None:
-                    return len(values)
-            return 0
+                    return list(values)
+            return []
+
+        # RFC 2136 §3.4.2.6 applies the update section in order, so the cap
+        # has to be walked in order too. A delete earlier in the same packet
+        # frees the slots its adds then use.
+        #
+        # Counting adds against the pre-packet state alone wedged a name
+        # permanently: once an RRset reached the cap it could only shrink by
+        # expiry, and the one operation that would clear it — delete the
+        # RRset, then re-add (§2.5.2 followed by §2.5.1) — was refused by the
+        # very rule that filled it. Measured on dnsmesh.io, 2026-12-22: a
+        # prekey RRset sat at 64 of 64 and refused every further publish,
+        # including one that deleted the whole RRset first.
+        # What is still at the owner as the packet is walked. The store is
+        # not written until the whole UPDATE is authorized, so re-reading it
+        # per op would answer with the pre-packet state every time and let
+        # the SAME delete free a slot once per repetition: two copies of
+        # `delete "old0"` against a full name of two would free both, and
+        # the adds behind them would take the RRset past the cap. A value
+        # frees its slot once, so it is removed from this set when it does.
+        remaining_values: dict = {}
+
+        def _live(owner_name: str) -> set:
+            """This owner's values as the packet has left them so far.
+
+            One source of truth, read from the store once. A separate
+            running counter beside this set is two things that have to
+            agree and eventually will not: a value added twice costs two
+            against a counter and one in the set, so one delete of it
+            leaves a count of a record that is gone, and a packet whose
+            result fits the cap is refused. The size of the set is the
+            number of records the name will hold, which is the only
+            number the cap is about.
+
+            The store is not written until the whole UPDATE is
+            authorized, so every op must be counted from the same
+            starting point, read once and then kept in step here.
+            """
+            if owner_name not in remaining_values:
+                remaining_values[owner_name] = set(_existing_values(owner_name))
+            return remaining_values[owner_name]
+
+        def _note_delete(owner_name: str, deleted_value: Optional[str]) -> None:
+            if max_values_per_name <= 0 or wall_packet:
+                return
+            live = _live(owner_name)
+            if deleted_value is None:
+                # §2.5.2, delete the RRset: nothing is left at this name.
+                live.clear()
+                return
+            # §2.5.4, delete one RR. Only a value still there frees a slot —
+            # decrementing on any delete would let a client send deletes for
+            # values that were never published, or repeat one, and add past
+            # the cap.
+            live.discard(deleted_value)
 
         for op, owner, value, ttl in ops:
+            if op == "delete":
+                _note_delete(owner, value)
+                continue
             if op != "add":
                 continue
             if max_value_bytes > 0 and value is not None:
@@ -688,20 +744,14 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             if max_ttl > 0 and ttl > max_ttl:
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
-            if max_values_per_name > 0 and not wall_packet:
-                if owner not in adds_per_owner:
-                    # First time we see this owner in this UPDATE —
-                    # seed the running count with whatever's in the
-                    # store today (including duplicates we'd dedupe).
-                    adds_per_owner[owner] = _existing_count(owner)
-                # Distinct-value adds count toward the cap. Repeated
-                # adds of an existing value collapse on the writer
-                # side (publish_txt_record dedupes), so they
-                # technically don't grow the RRset — but counting
-                # them stays conservative and matches what the HTTP
-                # publish path historically did.
-                adds_per_owner[owner] += 1
-                if adds_per_owner[owner] > max_values_per_name:
+            if max_values_per_name > 0 and not wall_packet and value is not None:
+                # Repeated adds of one value collapse into a single
+                # record on the writer side, so what the cap must bound
+                # is the number of distinct values this name is left
+                # holding -- which is what the set counts.
+                live = _live(owner)
+                live.add(value)
+                if len(live) > max_values_per_name:
                     response.set_rcode(dns.rcode.REFUSED)
                     return response
 

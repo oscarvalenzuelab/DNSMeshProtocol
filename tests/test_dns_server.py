@@ -1786,6 +1786,251 @@ class TestDnsUpdate:
         # And the existing values stayed intact.
         assert sorted(store.query_txt_record("foo.example.com")) == ["v0", "v1"]
 
+    def test_rrset_delete_in_the_same_packet_frees_the_cap(self):
+        """A name at the cap can still be replaced in one UPDATE.
+
+        Counting adds against the pre-packet state alone wedged a name
+        forever: at the cap it could only shrink by expiry, and
+        delete-the-RRset-then-re-add was refused by the rule that filled
+        it. Measured on dnsmesh.io 2026-12-22, a prekey RRset sat at 64
+        of 64 and refused every publish, this shape included.
+        """
+        store = InMemoryDNSStore()
+        store.publish_txt_record("foo.example.com", "old0")
+        store.publish_txt_record("foo.example.com", "old1")
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(dns.name.from_text("foo.example.com."), "TXT")
+            for i in range(2):
+                upd.add(
+                    dns.name.from_text("foo.example.com."),
+                    300,
+                    "TXT",
+                    f'"new{i}"',
+                )
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert sorted(store.query_txt_record("foo.example.com")) == [
+            "new0",
+            "new1",
+        ]
+
+    def test_deleting_a_value_this_packet_added_frees_its_slot(self):
+        """A slot freed by deleting a value the same packet added.
+
+        The cap was seeded from the store, so only values that were
+        already published could free a slot. A value added earlier in the
+        same UPDATE was counted against the cap and then could not be
+        taken back out of it: add A, delete A, add B was refused at a cap
+        of one, though it ends with a single value.
+
+        RFC 2136 3.4.2.6 applies an update section in order and as a
+        unit, so the only count that can be right is the one that follows
+        the same order.
+        """
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_values_per_name=1)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            name = dns.name.from_text("foo.example.com.")
+            upd.add(name, 300, "TXT", '"a"')
+            upd.delete(name, "TXT", '"a"')
+            upd.add(name, 300, "TXT", '"b"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert store.query_txt_record("foo.example.com") == ["b"]
+
+    def test_a_value_added_twice_is_one_record_against_the_cap(self):
+        """The cap bounds the records a name is left holding.
+
+        Repeated adds of one value collapse into a single record on the
+        writer side, so counting each add separately refuses packets
+        whose result fits. Keeping a counter beside the live set also
+        made the two disagree: two adds and one delete of the same value
+        left a count of a record that was gone.
+        """
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            name = dns.name.from_text("foo.example.com.")
+            upd.add(name, 300, "TXT", '"a"')
+            upd.add(name, 300, "TXT", '"a"')
+            upd.delete(name, "TXT", '"a"')
+            upd.add(name, 300, "TXT", '"b"')
+            upd.add(name, 300, "TXT", '"c"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert sorted(store.query_txt_record("foo.example.com")) == ["b", "c"]
+
+    def test_distinct_values_past_the_cap_are_still_refused(self):
+        """Counting the set must not stop the cap from biting.
+
+        The control for the test above: if the cap counted nothing at
+        all, that one would pass just the same.
+        """
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            name = dns.name.from_text("foo.example.com.")
+            for v in ("a", "b", "c"):
+                upd.add(name, 300, "TXT", f'"{v}"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.REFUSED
+        assert store.query_txt_record("foo.example.com") in (None, [])
+
+    def test_rrset_delete_does_not_raise_the_cap(self):
+        """Clearing the name frees its slots and no more than its slots."""
+        store = InMemoryDNSStore()
+        store.publish_txt_record("foo.example.com", "old0")
+        store.publish_txt_record("foo.example.com", "old1")
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(dns.name.from_text("foo.example.com."), "TXT")
+            for i in range(3):
+                upd.add(
+                    dns.name.from_text("foo.example.com."),
+                    300,
+                    "TXT",
+                    f'"new{i}"',
+                )
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.REFUSED
+        assert sorted(store.query_txt_record("foo.example.com")) == [
+            "old0",
+            "old1",
+        ]
+
+    def test_delete_of_a_value_that_is_not_there_frees_nothing(self):
+        """Otherwise the cap is bypassed by deleting values that do not
+        exist: send N such deletes, then N + existing adds."""
+        store = InMemoryDNSStore()
+        store.publish_txt_record("foo.example.com", "old0")
+        store.publish_txt_record("foo.example.com", "old1")
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(
+                dns.name.from_text("foo.example.com."),
+                "TXT",
+                '"never-published"',
+            )
+            upd.add(
+                dns.name.from_text("foo.example.com."),
+                300,
+                "TXT",
+                '"new0"',
+            )
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.REFUSED
+        assert sorted(store.query_txt_record("foo.example.com")) == [
+            "old0",
+            "old1",
+        ]
+
+    def test_deleting_one_real_value_frees_one_slot(self):
+        """The §2.5.4 form frees exactly the slot it removes."""
+        store = InMemoryDNSStore()
+        store.publish_txt_record("foo.example.com", "old0")
+        store.publish_txt_record("foo.example.com", "old1")
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(
+                dns.name.from_text("foo.example.com."),
+                "TXT",
+                '"old0"',
+            )
+            upd.add(
+                dns.name.from_text("foo.example.com."),
+                300,
+                "TXT",
+                '"new0"',
+            )
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert sorted(store.query_txt_record("foo.example.com")) == [
+            "new0",
+            "old1",
+        ]
+
+    def test_repeating_one_delete_frees_only_one_slot(self):
+        """A value frees its slot once, however many times it is deleted.
+
+        The store is not written until the whole UPDATE is authorized, so
+        a per-op re-read answers with the pre-packet state every time;
+        two copies of the same delete would each look valid and free a
+        slot, and the adds behind them would take the RRset past the cap.
+        """
+        store = InMemoryDNSStore()
+        store.publish_txt_record("foo.example.com", "old0")
+        store.publish_txt_record("foo.example.com", "old1")
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            for _ in range(2):
+                upd.delete(
+                    dns.name.from_text("foo.example.com."),
+                    "TXT",
+                    '"old0"',
+                )
+            for i in range(2):
+                upd.add(
+                    dns.name.from_text("foo.example.com."),
+                    300,
+                    "TXT",
+                    f'"new{i}"',
+                )
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        # One real deletion frees one slot: old1 stays, so only one add
+        # fits and two are asked for.
+        assert response.rcode() == dns.rcode.REFUSED
+        assert sorted(store.query_txt_record("foo.example.com")) == [
+            "old0",
+            "old1",
+        ]
+
+    def test_deleting_an_old_value_after_clearing_frees_nothing_more(self):
+        """An RRset delete already freed every slot at the name; naming
+        one of the gone values afterwards must not free another."""
+        store = InMemoryDNSStore()
+        store.publish_txt_record("foo.example.com", "old0")
+        store.publish_txt_record("foo.example.com", "old1")
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(dns.name.from_text("foo.example.com."), "TXT")
+            upd.delete(
+                dns.name.from_text("foo.example.com."),
+                "TXT",
+                '"old0"',
+            )
+            for i in range(3):
+                upd.add(
+                    dns.name.from_text("foo.example.com."),
+                    300,
+                    "TXT",
+                    f'"new{i}"',
+                )
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.REFUSED
+        assert sorted(store.query_txt_record("foo.example.com")) == [
+            "old0",
+            "old1",
+        ]
+
     def test_no_writer_means_refused(self):
         """A server constructed without a writer (read-only) refuses
         any UPDATE regardless of TSIG."""
