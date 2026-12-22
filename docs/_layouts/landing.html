@@ -169,6 +169,80 @@
 
   <script>
     (function() {
+      // A node's `endpoint` is whatever its operator published into public DNS.
+      // It reaches this page as untrusted input, so it is parsed rather than
+      // pattern-matched: `javascript:` in a heartbeat would otherwise become
+      // script execution on this origin for every visitor.
+      //
+      // The hostname check is not redundant. `new URL()` normalises "http:evil"
+      // into "http://evil/" — scheme-legal, hostname-present, and a link to a
+      // single-label host that cannot be a published node. Every endpoint in a
+      // public directory is a routable name, so a dot is required, with
+      // bracketed IPv6 literals allowed through as the one dotless legal form.
+      //
+      // A dot is not enough on its own, because a reachable address is not the
+      // same as a public one. `new URL()` expands "http://127.1" to
+      // "http://127.0.0.1/", and "localhost." and "[::1]" both satisfy the
+      // dot-or-bracket rule. Those resolve on the VISITOR's machine, not the
+      // operator's, so a hostile heartbeat could aim a click at somebody's own
+      // router, printer or cloud metadata service. Every node in a public
+      // directory is publicly routable by definition, so anything that is not
+      // is refused.
+      //
+      // Returns a URL on success, null on anything else.
+      function safeHttpUrl(value) {
+        if (typeof value !== 'string' || value === '') return null;
+        let url;
+        try {
+          url = new URL(value);
+        } catch (e) {
+          return null;
+        }
+        if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
+        if (!url.hostname) return null;
+        // Normalise once, and do every test on the result. A trailing dot is
+        // the DNS root and is legal in a URL, so "router." satisfies a bare
+        // includes('.') while being exactly the single-label local name that
+        // check exists to refuse.
+        const host = url.hostname.replace(/\.$/, '').toLowerCase();
+        if (!host) return null;
+        if (!host.includes('.') && !host.startsWith('[')) return null;
+        if (!isPubliclyRoutable(host)) return null;
+        return url;
+      }
+
+      // Is this hostname one a node could really be published at, rather
+      // than an address that points back at whoever is reading the page?
+      //
+      // Only a name is linked. An IP literal is refused outright, and that is
+      // a deletion rather than a restriction: deciding whether a literal is
+      // publicly routable means enumerating IANA's special-purpose registries
+      // -- loopback, RFC 1918, link-local, CGNAT, benchmarking, translation,
+      // documentation, multicast -- for v4 and v6, in both IPv4-mapped forms,
+      // and keeping up as IANA adds to them. Four review rounds here each
+      // found another range the previous one had missed, which is what a
+      // hand-written enumeration of someone else's registry always does.
+      //
+      // Nothing is lost by it. Every node in the directory publishes a domain,
+      // a node reached at a bare address is already unusual, and the fallback
+      // is a plain label, so its name still appears on the map. If a literal
+      // ever has to link, the check belongs on the directory's admission of
+      // the heartbeat, where the answer can be computed once and properly,
+      // not in a landing page.
+      // Takes the normalised host from safeHttpUrl: no trailing dot, lowercase.
+      function isPubliclyRoutable(name) {
+        // Bracketed means an IPv6 literal. Dotted-quad means IPv4. Neither
+        // is linked.
+        if (name.startsWith('[')) return false;
+        if (/^\d+\.\d+\.\d+\.\d+$/.test(name)) return false;
+
+        // A name that resolves to a private address still passes, and no
+        // check here can see a resolved address before the navigation
+        // happens. That boundary is which nodes the directory admits.
+        if (name === 'localhost' || name.endsWith('.localhost')) return false;
+        return true;
+      }
+
       try {
         fetch("{{ site.baseurl }}/directory/feed.json")
           .then(response => {
@@ -272,13 +346,37 @@
                 dot.setAttribute("cy", y);
                 svg.appendChild(dot);
 
-                // Label
+                // Label. When the operator publishes a usable endpoint, the
+                // name becomes a link to their node. `endpoint` arrives from a
+                // heartbeat in public DNS, so it is operator-supplied and never
+                // trusted: only http(s) is allowed through to an href, and
+                // anything else falls back to a plain, unlinked label.
                 const label = document.createElementNS("http://www.w3.org/2000/svg", "text");
                 label.setAttribute("class", "node-label");
                 label.setAttribute("x", x + 12);
                 label.setAttribute("y", y + 4);
                 label.textContent = node.geo.city;
-                svg.appendChild(label);
+
+                const target = safeHttpUrl(node.endpoint);
+                if (target) {
+                  const link = document.createElementNS("http://www.w3.org/2000/svg", "a");
+                  link.setAttribute("class", "node-link");
+                  link.setAttribute("href", target.href);
+                  link.setAttributeNS("http://www.w3.org/1999/xlink", "xlink:href", target.href);
+                  link.setAttribute("target", "_blank");
+                  link.setAttribute("rel", "noopener noreferrer");
+                  link.setAttribute("aria-label",
+                    node.geo.city + " node — opens " + target.hostname + " in a new tab");
+
+                  const tip = document.createElementNS("http://www.w3.org/2000/svg", "title");
+                  tip.textContent = target.hostname;
+                  link.appendChild(tip);
+
+                  link.appendChild(label);
+                  svg.appendChild(link);
+                } else {
+                  svg.appendChild(label);
+                }
 
                 // Sublabel
                 const sublabel = document.createElementNS("http://www.w3.org/2000/svg", "text");
