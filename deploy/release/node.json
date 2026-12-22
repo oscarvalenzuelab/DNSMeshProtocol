@@ -1,15 +1,15 @@
 {
-  "serial": 4,
-  "version": "0.9.2",
+  "serial": 5,
+  "version": "0.9.3",
   "min_version": "0.7.5",
-  "issued": "2026-12-21T08:40:40Z",
+  "issued": "2026-12-22T19:31:34Z",
   "wheel": {
-    "url": "https://files.pythonhosted.org/packages/4e/91/1b538ae8142bae6b14565e17b88fa906ecc04a672b9cc30c8f6159ea4a55/dnsmesh-0.9.2-py3-none-any.whl",
-    "sha256": "a10528219df2d8fc8ded4eb08214d37a83e6cd79c54e0dd36da21316d7ef46c4"
+    "url": "https://files.pythonhosted.org/packages/65/3c/eb20d5bcc390e6dbc9bc435526f9e370f5ad288d873ff346a6c3c5d41dc7/dnsmesh-0.9.3-py3-none-any.whl",
+    "sha256": "a8ebcd5d059e83f27ec1e280240d7a263a11d6ac482fa3dbcf640287bb9802af"
   },
   "lock": {
-    "url": "https://raw.githubusercontent.com/oscarvalenzuelab/DNSMeshProtocol/efd221a995ad2ceb5866c092430ae6eee3f78ab5/requirements-node.lock",
+    "url": "https://raw.githubusercontent.com/oscarvalenzuelab/DNSMeshProtocol/06eddf48a7fa0b9877a144ffbc5f6ed5c6b8d1ca/requirements-node.lock",
     "sha256": "06917779ae3dd97b5f32336ad0f07f009510b407021ade4dd9ed2c877c9a7cb5"
   },
-  "image": "ovalenzuela/dnsmesh-node@sha256:5ef4c4a70bf8610dde94c65659868f9928a003871b47fd0fe654e4c4d1405f29"
+  "image": "ovalenzuela/dnsmesh-node@sha256:a27afdb5488f21252c3a66f183bb37b383f55377acd597af90d54ba08f98a5ef"
 }
