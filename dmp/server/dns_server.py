@@ -653,7 +653,6 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 DEFAULT_UPDATE_MAX_VALUES_PER_NAME,
             )
         )
-        adds_per_owner: dict = {}
 
         # Codex round-17 P2: ``max_values_per_name`` must include
         # records ALREADY at this owner, not just the adds in the
@@ -678,9 +677,6 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                     return list(values)
             return []
 
-        def _existing_count(owner_name: str) -> int:
-            return len(_existing_values(owner_name))
-
         # RFC 2136 §3.4.2.6 applies the update section in order, so the cap
         # has to be walked in order too. A delete earlier in the same packet
         # frees the slots its adds then use.
@@ -701,53 +697,39 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         # frees its slot once, so it is removed from this set when it does.
         remaining_values: dict = {}
 
-        def _seed(owner_name: str) -> None:
-            """Start this owner's running state from what is published.
+        def _live(owner_name: str) -> set:
+            """This owner's values as the packet has left them so far.
 
-            The store is not written until the whole UPDATE is authorized,
-            so every op in one packet must be counted against the same
-            starting point, read once.
+            One source of truth, read from the store once. A separate
+            running counter beside this set is two things that have to
+            agree and eventually will not: a value added twice costs two
+            against a counter and one in the set, so one delete of it
+            leaves a count of a record that is gone, and a packet whose
+            result fits the cap is refused. The size of the set is the
+            number of records the name will hold, which is the only
+            number the cap is about.
+
+            The store is not written until the whole UPDATE is
+            authorized, so every op must be counted from the same
+            starting point, read once and then kept in step here.
             """
-            if owner_name in remaining_values:
-                return
-            remaining_values[owner_name] = set(_existing_values(owner_name))
-            adds_per_owner.setdefault(owner_name, _existing_count(owner_name))
-
-        def _note_add(owner_name: str, added_value: Optional[str]) -> None:
-            """Record a value this packet adds, so a later delete can free it.
-
-            Without this the live set only ever held what was already
-            published, so deleting a value the same packet added freed
-            nothing: add A, delete A, add B was refused at a cap of one,
-            though it ends with a single value. RFC 2136 3.4.2.6 applies
-            the update section in order and as a unit, so the only count
-            that can be right is the one that follows the same order.
-
-            The set is the point. Adding one value twice collapses to one
-            record, and a single delete of it must free what is actually
-            gone rather than both of the counts it cost.
-            """
-            if max_values_per_name <= 0 or wall_packet or added_value is None:
-                return
-            _seed(owner_name)
-            remaining_values[owner_name].add(added_value)
+            if owner_name not in remaining_values:
+                remaining_values[owner_name] = set(_existing_values(owner_name))
+            return remaining_values[owner_name]
 
         def _note_delete(owner_name: str, deleted_value: Optional[str]) -> None:
             if max_values_per_name <= 0 or wall_packet:
                 return
-            _seed(owner_name)
+            live = _live(owner_name)
             if deleted_value is None:
                 # §2.5.2, delete the RRset: nothing is left at this name.
-                remaining_values[owner_name].clear()
-                adds_per_owner[owner_name] = 0
+                live.clear()
                 return
             # §2.5.4, delete one RR. Only a value still there frees a slot —
             # decrementing on any delete would let a client send deletes for
             # values that were never published, or repeat one, and add past
             # the cap.
-            if deleted_value in remaining_values[owner_name]:
-                remaining_values[owner_name].discard(deleted_value)
-                adds_per_owner[owner_name] = max(0, adds_per_owner[owner_name] - 1)
+            live.discard(deleted_value)
 
         for op, owner, value, ttl in ops:
             if op == "delete":
@@ -762,22 +744,16 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
             if max_ttl > 0 and ttl > max_ttl:
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
-            if max_values_per_name > 0 and not wall_packet:
-                # First time we see this owner in this UPDATE — seed the
-                # running count with whatever's in the store today
-                # (including duplicates we'd dedupe).
-                _seed(owner)
-                # Distinct-value adds count toward the cap. Repeated
-                # adds of an existing value collapse on the writer
-                # side (publish_txt_record dedupes), so they
-                # technically don't grow the RRset — but counting
-                # them stays conservative and matches what the HTTP
-                # publish path historically did.
-                adds_per_owner[owner] += 1
-                if adds_per_owner[owner] > max_values_per_name:
+            if max_values_per_name > 0 and not wall_packet and value is not None:
+                # Repeated adds of one value collapse into a single
+                # record on the writer side, so what the cap must bound
+                # is the number of distinct values this name is left
+                # holding -- which is what the set counts.
+                live = _live(owner)
+                live.add(value)
+                if len(live) > max_values_per_name:
                     response.set_rcode(dns.rcode.REFUSED)
                     return response
-                _note_add(owner, value)
 
         # Auth disposition.
         had_tsig = bool(getattr(query, "had_tsig", False))

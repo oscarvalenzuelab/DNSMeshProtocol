@@ -1843,13 +1843,14 @@ class TestDnsUpdate:
         assert response.rcode() == dns.rcode.NOERROR
         assert store.query_txt_record("foo.example.com") == ["b"]
 
-    def test_adding_a_value_twice_then_deleting_it_once_frees_one_slot(self):
-        """Tracking in-packet adds must not over-credit a delete.
+    def test_a_value_added_twice_is_one_record_against_the_cap(self):
+        """The cap bounds the records a name is left holding.
 
-        Adding the same value twice collapses to one record, and the cap
-        counts both. One delete of it must free what is actually gone,
-        not both counts, or a packet could add past the cap by repeating
-        a value and deleting it once.
+        Repeated adds of one value collapse into a single record on the
+        writer side, so counting each add separately refuses packets
+        whose result fits. Keeping a counter beside the live set also
+        made the two disagree: two adds and one delete of the same value
+        left a count of a record that was gone.
         """
         store = InMemoryDNSStore()
         server, port = self._server(store, update_max_values_per_name=2)
@@ -1863,7 +1864,26 @@ class TestDnsUpdate:
             upd.add(name, 300, "TXT", '"c"')
             upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
             response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert sorted(store.query_txt_record("foo.example.com")) == ["b", "c"]
+
+    def test_distinct_values_past_the_cap_are_still_refused(self):
+        """Counting the set must not stop the cap from biting.
+
+        The control for the test above: if the cap counted nothing at
+        all, that one would pass just the same.
+        """
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            name = dns.name.from_text("foo.example.com.")
+            for v in ("a", "b", "c"):
+                upd.add(name, 300, "TXT", f'"{v}"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
         assert response.rcode() == dns.rcode.REFUSED
+        assert store.query_txt_record("foo.example.com") in (None, [])
 
     def test_rrset_delete_does_not_raise_the_cap(self):
         """Clearing the name frees its slots and no more than its slots."""
