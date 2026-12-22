@@ -199,7 +199,12 @@
           return null;
         }
         if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
-        const host = url.hostname;
+        if (!url.hostname) return null;
+        // Normalise once, and do every test on the result. A trailing dot is
+        // the DNS root and is legal in a URL, so "router." satisfies a bare
+        // includes('.') while being exactly the single-label local name that
+        // check exists to refuse.
+        const host = url.hostname.replace(/\.$/, '').toLowerCase();
         if (!host) return null;
         if (!host.includes('.') && !host.startsWith('[')) return null;
         if (!isPubliclyRoutable(host)) return null;
@@ -224,11 +229,8 @@
       // ever has to link, the check belongs on the directory's admission of
       // the heartbeat, where the answer can be computed once and properly,
       // not in a landing page.
-      function isPubliclyRoutable(host) {
-        // Trailing dot is the DNS root and is legal in a URL, so "localhost."
-        // has to be compared with it removed.
-        const name = host.replace(/\.$/, '').toLowerCase();
-
+      // Takes the normalised host from safeHttpUrl: no trailing dot, lowercase.
+      function isPubliclyRoutable(name) {
         // Bracketed means an IPv6 literal. Dotted-quad means IPv4. Neither
         // is linked.
         if (name.startsWith('[')) return false;
