@@ -663,7 +663,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         # existing count; backends that don't expose a query path
         # gracefully fall back to per-packet counting. We also check
         # the server's primary reader as a secondary source.
-        def _existing_count(owner_name: str) -> int:
+        def _existing_values(owner_name: str) -> List[str]:
             for src in (writer, getattr(self.server, "reader", None)):
                 if src is None:
                     continue
@@ -675,10 +675,42 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 except Exception:
                     continue
                 if values is not None:
-                    return len(values)
-            return 0
+                    return list(values)
+            return []
+
+        def _existing_count(owner_name: str) -> int:
+            return len(_existing_values(owner_name))
+
+        # RFC 2136 §3.4.2.6 applies the update section in order, so the cap
+        # has to be walked in order too. A delete earlier in the same packet
+        # frees the slots its adds then use.
+        #
+        # Counting adds against the pre-packet state alone wedged a name
+        # permanently: once an RRset reached the cap it could only shrink by
+        # expiry, and the one operation that would clear it — delete the
+        # RRset, then re-add (§2.5.2 followed by §2.5.1) — was refused by the
+        # very rule that filled it. Measured on dnsmesh.io, 2026-12-22: a
+        # prekey RRset sat at 64 of 64 and refused every further publish,
+        # including one that deleted the whole RRset first.
+        def _note_delete(owner_name: str, deleted_value: Optional[str]) -> None:
+            if max_values_per_name <= 0 or wall_packet:
+                return
+            if owner_name not in adds_per_owner:
+                adds_per_owner[owner_name] = _existing_count(owner_name)
+            if deleted_value is None:
+                # §2.5.2, delete the RRset: nothing is left at this name.
+                adds_per_owner[owner_name] = 0
+                return
+            # §2.5.4, delete one RR. Only a value actually present frees a
+            # slot — decrementing on any delete would let a client send
+            # deletes for values that do not exist and add past the cap.
+            if deleted_value in _existing_values(owner_name):
+                adds_per_owner[owner_name] = max(0, adds_per_owner[owner_name] - 1)
 
         for op, owner, value, ttl in ops:
+            if op == "delete":
+                _note_delete(owner, value)
+                continue
             if op != "add":
                 continue
             if max_value_bytes > 0 and value is not None:
