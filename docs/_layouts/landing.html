@@ -221,11 +221,13 @@
           if (v6 === '::1' || v6 === '::') return false;
           // Unique-local is fc00::/7, so any first hextet beginning fc or fd.
           if (v6.startsWith('fc') || v6.startsWith('fd')) return false;
-          // Link-local is fe80::/10, which runs fe80 to febf -- not fe80
-          // alone. Compare the hextet, because "fe80:" as a prefix lets
-          // fe90::1 and febf::1 straight through.
+          // Link-local is fe80::/10, running fe80 to febf -- not fe80 alone,
+          // so this compares the hextet rather than matching "fe80:", which
+          // let fe90::1 and febf::1 straight through. Site-local, fec0::/10,
+          // runs fec0 to feff and is deprecated but still deployed, and the
+          // two ranges are contiguous, so one comparison covers both.
           const first = parseInt((v6.split(':')[0] || '0'), 16);
-          if (first >= 0xfe80 && first <= 0xfebf) return false;
+          if (first >= 0xfe80 && first <= 0xfeff) return false;
           // An IPv4-mapped address does not survive as a dotted quad:
           // `new URL()` rewrites "[::ffff:127.0.0.1]" to "[::ffff:7f00:1]",
           // so the two hex groups have to be decoded back into octets.
