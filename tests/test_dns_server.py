@@ -1817,6 +1817,54 @@ class TestDnsUpdate:
             "new1",
         ]
 
+    def test_deleting_a_value_this_packet_added_frees_its_slot(self):
+        """A slot freed by deleting a value the same packet added.
+
+        The cap was seeded from the store, so only values that were
+        already published could free a slot. A value added earlier in the
+        same UPDATE was counted against the cap and then could not be
+        taken back out of it: add A, delete A, add B was refused at a cap
+        of one, though it ends with a single value.
+
+        RFC 2136 3.4.2.6 applies an update section in order and as a
+        unit, so the only count that can be right is the one that follows
+        the same order.
+        """
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_values_per_name=1)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            name = dns.name.from_text("foo.example.com.")
+            upd.add(name, 300, "TXT", '"a"')
+            upd.delete(name, "TXT", '"a"')
+            upd.add(name, 300, "TXT", '"b"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert store.query_txt_record("foo.example.com") == ["b"]
+
+    def test_adding_a_value_twice_then_deleting_it_once_frees_one_slot(self):
+        """Tracking in-packet adds must not over-credit a delete.
+
+        Adding the same value twice collapses to one record, and the cap
+        counts both. One delete of it must free what is actually gone,
+        not both counts, or a packet could add past the cap by repeating
+        a value and deleting it once.
+        """
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_values_per_name=2)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            name = dns.name.from_text("foo.example.com.")
+            upd.add(name, 300, "TXT", '"a"')
+            upd.add(name, 300, "TXT", '"a"')
+            upd.delete(name, "TXT", '"a"')
+            upd.add(name, 300, "TXT", '"b"')
+            upd.add(name, 300, "TXT", '"c"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.REFUSED
+
     def test_rrset_delete_does_not_raise_the_cap(self):
         """Clearing the name frees its slots and no more than its slots."""
         store = InMemoryDNSStore()

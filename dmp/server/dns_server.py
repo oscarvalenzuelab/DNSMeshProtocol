@@ -701,15 +701,41 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         # frees its slot once, so it is removed from this set when it does.
         remaining_values: dict = {}
 
+        def _seed(owner_name: str) -> None:
+            """Start this owner's running state from what is published.
+
+            The store is not written until the whole UPDATE is authorized,
+            so every op in one packet must be counted against the same
+            starting point, read once.
+            """
+            if owner_name in remaining_values:
+                return
+            remaining_values[owner_name] = set(_existing_values(owner_name))
+            adds_per_owner.setdefault(owner_name, _existing_count(owner_name))
+
+        def _note_add(owner_name: str, added_value: Optional[str]) -> None:
+            """Record a value this packet adds, so a later delete can free it.
+
+            Without this the live set only ever held what was already
+            published, so deleting a value the same packet added freed
+            nothing: add A, delete A, add B was refused at a cap of one,
+            though it ends with a single value. RFC 2136 3.4.2.6 applies
+            the update section in order and as a unit, so the only count
+            that can be right is the one that follows the same order.
+
+            The set is the point. Adding one value twice collapses to one
+            record, and a single delete of it must free what is actually
+            gone rather than both of the counts it cost.
+            """
+            if max_values_per_name <= 0 or wall_packet or added_value is None:
+                return
+            _seed(owner_name)
+            remaining_values[owner_name].add(added_value)
+
         def _note_delete(owner_name: str, deleted_value: Optional[str]) -> None:
             if max_values_per_name <= 0 or wall_packet:
                 return
-            if owner_name not in remaining_values:
-                values = _existing_values(owner_name)
-                remaining_values[owner_name] = set(values)
-                adds_per_owner.setdefault(owner_name, len(values))
-            if owner_name not in adds_per_owner:
-                adds_per_owner[owner_name] = _existing_count(owner_name)
+            _seed(owner_name)
             if deleted_value is None:
                 # §2.5.2, delete the RRset: nothing is left at this name.
                 remaining_values[owner_name].clear()
@@ -737,11 +763,10 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
             if max_values_per_name > 0 and not wall_packet:
-                if owner not in adds_per_owner:
-                    # First time we see this owner in this UPDATE —
-                    # seed the running count with whatever's in the
-                    # store today (including duplicates we'd dedupe).
-                    adds_per_owner[owner] = _existing_count(owner)
+                # First time we see this owner in this UPDATE — seed the
+                # running count with whatever's in the store today
+                # (including duplicates we'd dedupe).
+                _seed(owner)
                 # Distinct-value adds count toward the cap. Repeated
                 # adds of an existing value collapse on the writer
                 # side (publish_txt_record dedupes), so they
@@ -752,6 +777,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 if adds_per_owner[owner] > max_values_per_name:
                     response.set_rcode(dns.rcode.REFUSED)
                     return response
+                _note_add(owner, value)
 
         # Auth disposition.
         had_tsig = bool(getattr(query, "had_tsig", False))
