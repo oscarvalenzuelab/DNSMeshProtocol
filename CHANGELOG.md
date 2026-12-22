@@ -10,10 +10,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [0.9.3] — 2026-12-22 — A delete frees the slots its own update then fills
 
 ### Fixed
-- A DNS UPDATE that deletes records and adds records in the same message now counts the deletes before the adds, so a client replacing its own records is no longer refused for exceeding the per-owner limit it was about to come back under (#259).
+- The per-owner record limit is now walked in message order, as RFC 2136 applies the update section, so a delete earlier in a DNS UPDATE frees the slots the adds behind it use. A name that reached the limit could previously only shrink by expiry: deleting the RRset and re-adding it in one message was refused by the rule that had filled it (#259).
 
 ### Changed
-- On the project site, each node name in "the network, right now" links to that operator's own site. Only a hostname is linked: an address literal is refused, so a published endpoint cannot point a visitor's click back at their own machine (#257).
+- On the project site, each node name in "the network, right now" links to that operator's own site. Only http and https hostnames are linked. An address literal is refused, as is localhost, so a published endpoint cannot send a click to an address on the visitor's own machine by writing one down. A hostname that resolves to a private or loopback address still can: the page cannot resolve names (#257).
 
 ## [0.9.2] — 2026-12-21 — Simpler home page
 
