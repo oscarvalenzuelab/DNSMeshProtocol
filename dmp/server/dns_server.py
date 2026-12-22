@@ -692,19 +692,35 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         # very rule that filled it. Measured on dnsmesh.io, 2026-12-22: a
         # prekey RRset sat at 64 of 64 and refused every further publish,
         # including one that deleted the whole RRset first.
+        # What is still at the owner as the packet is walked. The store is
+        # not written until the whole UPDATE is authorized, so re-reading it
+        # per op would answer with the pre-packet state every time and let
+        # the SAME delete free a slot once per repetition: two copies of
+        # `delete "old0"` against a full name of two would free both, and
+        # the adds behind them would take the RRset past the cap. A value
+        # frees its slot once, so it is removed from this set when it does.
+        remaining_values: dict = {}
+
         def _note_delete(owner_name: str, deleted_value: Optional[str]) -> None:
             if max_values_per_name <= 0 or wall_packet:
                 return
+            if owner_name not in remaining_values:
+                values = _existing_values(owner_name)
+                remaining_values[owner_name] = set(values)
+                adds_per_owner.setdefault(owner_name, len(values))
             if owner_name not in adds_per_owner:
                 adds_per_owner[owner_name] = _existing_count(owner_name)
             if deleted_value is None:
                 # §2.5.2, delete the RRset: nothing is left at this name.
+                remaining_values[owner_name].clear()
                 adds_per_owner[owner_name] = 0
                 return
-            # §2.5.4, delete one RR. Only a value actually present frees a
-            # slot — decrementing on any delete would let a client send
-            # deletes for values that do not exist and add past the cap.
-            if deleted_value in _existing_values(owner_name):
+            # §2.5.4, delete one RR. Only a value still there frees a slot —
+            # decrementing on any delete would let a client send deletes for
+            # values that were never published, or repeat one, and add past
+            # the cap.
+            if deleted_value in remaining_values[owner_name]:
+                remaining_values[owner_name].discard(deleted_value)
                 adds_per_owner[owner_name] = max(0, adds_per_owner[owner_name] - 1)
 
         for op, owner, value, ttl in ops:
