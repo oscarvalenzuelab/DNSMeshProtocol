@@ -7,6 +7,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-22 — A delete frees the slots its own update then fills
+
+### Fixed
+- The per-owner record limit is now walked in message order, as RFC 2136 applies the update section, so a delete earlier in a DNS UPDATE frees the slots the adds behind it use. A client replacing its own records does exactly that, and at the limit it was refused: the adds were judged against a store that still held what the delete was about to remove. Deleting without re-adding always worked (#259).
+
+### Changed
+- On the project site, each node name in "the network, right now" links to that operator's own site. Only http and https hostnames are linked. An address literal is refused, as is localhost, so a published endpoint cannot send a click to an address on the visitor's own machine by writing one down. A hostname that resolves to a private or loopback address still can: the page cannot resolve names (#257).
+
 ## [0.9.2] — 2026-12-21 — Simpler home page
 
 ### Changed

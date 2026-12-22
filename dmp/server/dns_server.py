@@ -681,13 +681,17 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
         # has to be walked in order too. A delete earlier in the same packet
         # frees the slots its adds then use.
         #
-        # Counting adds against the pre-packet state alone wedged a name
-        # permanently: once an RRset reached the cap it could only shrink by
-        # expiry, and the one operation that would clear it — delete the
-        # RRset, then re-add (§2.5.2 followed by §2.5.1) — was refused by the
-        # very rule that filled it. Measured on dnsmesh.io, 2026-12-22: a
-        # prekey RRset sat at 64 of 64 and refused every further publish,
-        # including one that deleted the whole RRset first.
+        # Counting adds against the pre-packet state alone wedged the one
+        # operation a client actually uses to replace its records: delete the
+        # RRset, then re-add it (§2.5.2 followed by §2.5.1) in a single
+        # UPDATE. The adds were judged against a store that still held
+        # everything the delete was about to remove, so a name at the cap
+        # refused its own replacement. A delete-only UPDATE was never
+        # refused: the old loop skipped every op that was not an add, so the
+        # RRset could always be shrunk, just never shrunk and refilled at
+        # once. Measured on dnsmesh.io, 2026-12-22: a prekey RRset sat at 64
+        # of 64 and refused every further publish, including one that
+        # deleted the whole RRset first.
         # What is still at the owner as the packet is walked. The store is
         # not written until the whole UPDATE is authorized, so re-reading it
         # per op would answer with the pre-packet state every time and let
