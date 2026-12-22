@@ -7,6 +7,14 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.3] — 2026-12-22 — A delete frees the slots its own update then fills
+
+### Fixed
+- A DNS UPDATE that deletes records and adds records in the same message now counts the deletes before the adds, so a client replacing its own records is no longer refused for exceeding the per-owner limit it was about to come back under (#259).
+
+### Changed
+- On the project site, each node name in "the network, right now" links to that operator's own site. Only a hostname is linked: an address literal is refused, so a published endpoint cannot point a visitor's click back at their own machine (#257).
+
 ## [0.9.2] — 2026-12-21 — Simpler home page
 
 ### Changed
