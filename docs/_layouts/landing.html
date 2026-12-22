@@ -180,6 +180,15 @@
       // public directory is a routable name, so a dot is required, with
       // bracketed IPv6 literals allowed through as the one dotless legal form.
       //
+      // A dot is not enough on its own, because a reachable address is not the
+      // same as a public one. `new URL()` expands "http://127.1" to
+      // "http://127.0.0.1/", and "localhost." and "[::1]" both satisfy the
+      // dot-or-bracket rule. Those resolve on the VISITOR's machine, not the
+      // operator's, so a hostile heartbeat could aim a click at somebody's own
+      // router, printer or cloud metadata service. Every node in a public
+      // directory is publicly routable by definition, so anything that is not
+      // is refused.
+      //
       // Returns a URL on success, null on anything else.
       function safeHttpUrl(value) {
         if (typeof value !== 'string' || value === '') return null;
@@ -193,7 +202,53 @@
         const host = url.hostname;
         if (!host) return null;
         if (!host.includes('.') && !host.startsWith('[')) return null;
+        if (!isPubliclyRoutable(host)) return null;
         return url;
+      }
+
+      // Is this hostname one a node could really be published at, rather than
+      // an address that points back at whoever is reading the page?
+      function isPubliclyRoutable(host) {
+        // Trailing dot is the DNS root and is legal in a URL, so "localhost."
+        // has to be compared with it removed.
+        const name = host.replace(/\.$/, '').toLowerCase();
+        if (name === 'localhost' || name.endsWith('.localhost')) return false;
+
+        // IPv6 arrives bracketed. Loopback and link-local are the two that
+        // resolve on the reader's side; "::ffff:127.0.0.1" maps IPv4 in.
+        if (name.startsWith('[')) {
+          const v6 = name.slice(1, -1);
+          if (v6 === '::1' || v6 === '::') return false;
+          if (v6.startsWith('fe80:') || v6.startsWith('fc') || v6.startsWith('fd')) return false;
+          // An IPv4-mapped address does not survive as a dotted quad:
+          // `new URL()` rewrites "[::ffff:127.0.0.1]" to "[::ffff:7f00:1]",
+          // so the two hex groups have to be decoded back into octets.
+          const hex = v6.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/);
+          if (hex) {
+            const hi = parseInt(hex[1], 16), lo = parseInt(hex[2], 16);
+            return isPublicIpv4(
+              [hi >> 8, hi & 255, lo >> 8, lo & 255].join('.'));
+          }
+          const quad = v6.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+          return quad ? isPublicIpv4(quad[1]) : true;
+        }
+
+        // A dotted-quad is an address; anything else is a name, and a name
+        // can still resolve anywhere, which no check here can decide.
+        return /^\d+\.\d+\.\d+\.\d+$/.test(name) ? isPublicIpv4(name) : true;
+      }
+
+      function isPublicIpv4(addr) {
+        const p = addr.split('.').map(Number);
+        if (p.length !== 4 || p.some(n => !Number.isInteger(n) || n < 0 || n > 255)) return false;
+        if (p[0] === 0 || p[0] === 127) return false;                      // this host, loopback
+        if (p[0] === 10) return false;                                     // RFC 1918
+        if (p[0] === 172 && p[1] >= 16 && p[1] <= 31) return false;        // RFC 1918
+        if (p[0] === 192 && p[1] === 168) return false;                    // RFC 1918
+        if (p[0] === 169 && p[1] === 254) return false;                    // link-local, metadata
+        if (p[0] === 100 && p[1] >= 64 && p[1] <= 127) return false;       // CGNAT
+        if (p[0] >= 224) return false;                                     // multicast, reserved
+        return true;
       }
 
       try {
