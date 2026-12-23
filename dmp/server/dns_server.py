@@ -677,6 +677,36 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                     return list(values)
             return []
 
+        # RFC 2136 §3.4.2.3 and §3.4.2.4: deleting an RRset or an RR that
+        # is not there is a no-op, not an error. The writers cannot say
+        # which they mean by False: the sqlite and in-memory stores return
+        # it for "nothing matched", a fanout writer for "no quorum". So a
+        # False delete is checked against the store. If a store that can be
+        # read says the target is gone, the delete reached its end state
+        # and the UPDATE goes on. If the target is still there, or nothing
+        # can be read, it stays a SERVFAIL.
+        #
+        # Without this a client wedged as soon as its RRset emptied: a
+        # replace is "delete the RRset, then add", and the delete of an
+        # RRset that had expired away answered SERVFAIL on every retry.
+        # Measured on dnsmesh.io, 2026-12-23: a prekey RRset whose records
+        # had all expired refused every refresh.
+        def _delete_target_absent(owner_name: str, value: Optional[str]) -> bool:
+            for src in (writer, getattr(self.server, "reader", None)):
+                if src is None:
+                    continue
+                q = getattr(src, "query_txt_record", None)
+                if not callable(q):
+                    continue
+                try:
+                    values = q(owner_name)
+                except Exception:
+                    return False
+                if not values:
+                    return True
+                return value is not None and value not in values
+            return False
+
         # RFC 2136 §3.4.2.6 applies the update section in order, so the cap
         # has to be walked in order too. A delete earlier in the same packet
         # frees the slots its adds then use.
@@ -911,6 +941,8 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                     ok = writer.publish_txt_record(owner, value, ttl=ttl)
                 elif op == "delete":
                     ok = writer.delete_txt_record(owner, value=value)
+                    if not ok and _delete_target_absent(owner, value):
+                        ok = True
                 else:
                     ok = False
             except Exception:
