@@ -935,6 +935,27 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 applied.append((op, owner, value, clamped_ttl))
             ops = applied
 
+        # A store that can apply the whole UPDATE in one transaction gets
+        # it in one call. A prekey refresh is a delete-everything-then-add
+        # replace; applied op by op, a failure part way left the RRset
+        # half replaced or empty, and senders then fell back to the
+        # long-term key.
+        apply_batch = getattr(writer, "apply_txt_ops", None)
+        if callable(apply_batch):
+            try:
+                ok = bool(apply_batch(list(ops)))
+            except Exception:
+                log.exception("writer raised during batch UPDATE apply; SERVFAIL")
+                ok = False
+            if not ok:
+                log.info(
+                    "batch UPDATE apply failed for %d op(s); nothing changed, "
+                    "answering SERVFAIL",
+                    len(ops),
+                )
+                response.set_rcode(dns.rcode.SERVFAIL)
+            return response
+
         for op, owner, value, ttl in ops:
             try:
                 if op == "add" and value is not None:

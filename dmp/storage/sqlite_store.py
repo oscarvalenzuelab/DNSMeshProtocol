@@ -266,6 +266,54 @@ class SqliteMailboxStore(DNSRecordStore):
             )
             return cur.rowcount > 0
 
+    def apply_txt_ops(self, ops: List[Tuple[str, str, Optional[str], int]]) -> bool:
+        """Apply one UPDATE's ops as a single transaction.
+
+        ``ops`` are ``(op, name, value, ttl)`` with ``op`` ``"add"`` or
+        ``"delete"``. Deleting a value that is not there is a no-op. Any
+        invalid op or error rolls everything back and returns False, so a
+        replace can never leave a name half replaced or empty.
+        """
+        now_s = int(time.time())
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                for op, name, value, ttl in ops:
+                    if op == "add" and value is not None:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO records "
+                            "(name, value, ttl, created_at, expires_at, "
+                            "stored_ts, value_hash) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                name,
+                                value,
+                                int(ttl),
+                                now_s,
+                                now_s + int(ttl),
+                                now_ms,
+                                _hash_value(value),
+                            ),
+                        )
+                    elif op == "delete":
+                        if value is None:
+                            self._conn.execute(
+                                "DELETE FROM records WHERE name = ?", (name,)
+                            )
+                        else:
+                            self._conn.execute(
+                                "DELETE FROM records WHERE name = ? AND value = ?",
+                                (name, value),
+                            )
+                    else:
+                        raise ValueError(f"unusable op {op!r} for {name}")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                return False
+            self._conn.execute("COMMIT")
+        return True
+
     def query_txt_record(self, name: str) -> Optional[List[str]]:
         now = int(time.time())
         with self._lock:
