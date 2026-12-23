@@ -7,6 +7,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.5] — 2026-12-23 — Deleting what is not there is not a failure
+
+### Fixed
+- A DNS UPDATE that deletes an RRset or a record that is not there now goes on, as RFC 2136 §3.4.2.3 and §3.4.2.4 require. It used to answer SERVFAIL. A client replaces its records with "delete the RRset, then add", so a user whose prekeys had all expired got SERVFAIL on every refresh and could never publish again. A delete that fails while its target is still in the store still answers SERVFAIL (#266).
+
 ## [0.9.4] — 2026-12-22 — A refused key is reported as one
 
 ### Fixed
