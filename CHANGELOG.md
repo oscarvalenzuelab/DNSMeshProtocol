@@ -8,7 +8,7 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 ## [Unreleased]
 
 ### Fixed
-- `dnsmesh identity publish` now sends the token when you registered at one address of a node and your config publishes to its other one, such as `dmp.dnsmesh.io` and `dnsmesh.io`. It used to send none, and the node answered 401. `dnsmesh register` asks the address in your config for its node name and links the token to it only if it is the same node. If you are affected, run `dnsmesh register` once more (#263).
+- `dnsmesh identity publish` now sends the token when you registered at one address of a node and your config publishes to its other one, such as `dmp.dnsmesh.io` and `dnsmesh.io`. It used to send none, and the node answered 401. `dnsmesh register` links the token to the address in your config only if the zone names that address in its signed DNS record and the address answers with the same node name. If you are affected, run `dnsmesh register` once more (#263).
 - When a publish gets a 401 because no token was sent, the error says so and names the hosts you do have tokens for (#263).
 - `dnsmesh register --node host:port` saves the token instead of failing after the node issued it (#263).
 

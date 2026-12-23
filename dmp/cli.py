@@ -3783,6 +3783,9 @@ def _endpoint_is_node(endpoint: str, node_name: str, scheme: str) -> bool:
     over: after https, an answer over plain http proves nothing, because
     anybody on the network could have given it. A redirect proves nothing
     either: the token would go to the address that redirects.
+
+    An address can lie about its name, so this is only half of the check. See
+    ``_zone_names_endpoint`` for the other half.
     """
     import requests
 
@@ -3797,6 +3800,33 @@ def _endpoint_is_node(endpoint: str, node_name: str, scheme: str) -> bool:
     except (requests.RequestException, ValueError):
         return False
     return isinstance(body, dict) and body.get("node") == node_name
+
+
+def _zone_names_endpoint(
+    reader: DNSRecordReader, zone: str, endpoint_host: str
+) -> bool:
+    """Whether the DNS of ``zone`` says its node is reached at ``endpoint_host``.
+
+    Nodes publish a signed heartbeat with the address of their HTTP API in the
+    zone they serve. Only whoever runs the zone can put one there, so another
+    server cannot claim the token by pretending to be the node.
+    """
+    from dmp.client.node_tokens import host_from_endpoint
+    from dmp.core.heartbeat import HeartbeatRecord
+    from dmp.server.heartbeat_worker import heartbeat_rrset_name
+
+    try:
+        values = reader.query_txt_record(heartbeat_rrset_name(zone)) or []
+    except Exception:
+        # The reader can fail in many ways. None of them is a yes.
+        return False
+    for wire in values:
+        # A resolver may have cached the record, so its age is fine as long as
+        # it has not expired.
+        rec = HeartbeatRecord.parse_and_verify(wire, ts_skew_seconds=7 * 86400)
+        if rec is not None and host_from_endpoint(rec.endpoint) == endpoint_host:
+            return True
+    return False
 
 
 def cmd_register(args: argparse.Namespace) -> int:
@@ -3943,7 +3973,13 @@ def cmd_register(args: argparse.Namespace) -> int:
     # have two, such as dnsmesh.io and dmp.dnsmesh.io.
     endpoint_host = host_from_endpoint(cfg.endpoint or "")
     elsewhere = endpoint_host is not None and endpoint_host != token_host
-    linked = elsewhere and _endpoint_is_node(cfg.endpoint, node_hostname, args.scheme)
+    linked = (
+        elsewhere
+        and _zone_names_endpoint(
+            _make_reader(cfg), subject.rpartition("@")[2], endpoint_host
+        )
+        and _endpoint_is_node(cfg.endpoint, node_hostname, args.scheme)
+    )
     path = save_token(
         token_host,
         token=token,

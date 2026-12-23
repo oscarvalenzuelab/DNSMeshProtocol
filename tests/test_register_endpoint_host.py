@@ -1,8 +1,8 @@
 """A token registered at one of a node's addresses works at the other (#263).
 
 All live nodes serve their HTTP API on two hostnames. These tests run the
-real commands against a real node reached as ``localhost`` (the address given
-to ``register``) and ``127.0.0.1`` (the address in the config).
+real commands against a real node reached as ``dmp.example.com`` (the address
+given to ``register``) and ``example.com`` (the address in the config).
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -17,6 +18,8 @@ import pytest
 
 from dmp import cli
 from dmp.client import node_tokens as nt
+from dmp.core.crypto import DMPCrypto
+from dmp.core.heartbeat import HeartbeatRecord
 from dmp.network.memory import InMemoryDNSStore
 from dmp.server.http_api import DMPHttpApi
 from dmp.server.registration import RegistrationConfig
@@ -73,6 +76,42 @@ def home(tmp_path: Path, monkeypatch):
     return path
 
 
+@pytest.fixture(autouse=True)
+def local_names(monkeypatch):
+    """example.com and every name under it is this machine."""
+    real = socket.getaddrinfo
+
+    def lookup(host, *args, **kwargs):
+        if isinstance(host, str) and (f".{host}").endswith(".example.com"):
+            host = "127.0.0.1"
+        return real(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+
+
+@pytest.fixture(autouse=True)
+def zone(monkeypatch):
+    """The DNS of the user's zone. Tests publish into it."""
+    store = InMemoryDNSStore()
+    monkeypatch.setattr(cli, "_make_reader", lambda config: store)
+    return store
+
+
+def _announce(zone, endpoint: str, *, at: str = "dmp.example.com", age: int = 0):
+    """Publish the signed record that names the zone's own API address."""
+    crypto = DMPCrypto.from_passphrase("operator", salt=b"0" * 32)
+    ts = int(time.time()) - age
+    wire = HeartbeatRecord(
+        endpoint=endpoint,
+        operator_spk=crypto.get_signing_public_key_bytes(),
+        version="0.9.5",
+        ts=ts,
+        exp=ts + 86400,
+        claim_provider_zone=at,
+    ).sign(crypto)
+    assert zone.publish_txt_record(f"_dnsmesh-heartbeat.{at}", wire)
+
+
 def _init(endpoint: str) -> None:
     rc = cli.main(
         [
@@ -104,35 +143,81 @@ def _names(store: InMemoryDNSStore) -> list:
     return [n for n in store.list_names() if n.startswith("id-")]
 
 
-def test_publish_works_when_the_node_has_two_addresses(home, start_node):
+# Nodes publish the record every few minutes, and resolvers cache it.
+@pytest.mark.parametrize("age", [0, 3600])
+def test_publish_works_when_the_node_has_two_addresses(home, start_node, zone, age):
     api, store = start_node("dmp.example.com")
-    _init(f"http://127.0.0.1:{api.port}")
-    _register(f"localhost:{api.port}")
+    _announce(zone, f"http://example.com:{api.port}", age=age)
+    _init(f"http://example.com:{api.port}")
+    _register(f"dmp.example.com:{api.port}")
 
     assert _publish() == 0
     assert len(_names(store)) == 1
 
 
-def test_token_is_not_sent_to_a_different_node(home, start_node, capsys):
+def test_an_address_that_only_claims_to_be_the_node_gets_nothing(
+    home, start_node, zone
+):
+    """The other server lies about its name. The zone says where the node is."""
     mine, _ = start_node("dmp.example.com")
-    other, other_store = start_node("other.example")
-    _init(f"http://127.0.0.1:{other.port}")
-    _register(f"localhost:{mine.port}")
+    liar, _ = start_node("dmp.example.com")
+    _announce(zone, f"http://dmp.example.com:{mine.port}")
+    _init(f"http://example.com:{liar.port}")
+    _register(f"dmp.example.com:{mine.port}")
+
+    assert nt.bearer_for_endpoint("http://dmp.example.com")
+    assert nt.bearer_for_endpoint("http://example.com") is None
+
+
+@pytest.mark.parametrize("problem", ["missing", "forged", "expired", "dns fails"])
+def test_no_link_without_a_good_record_in_the_zone(
+    home, start_node, zone, problem, monkeypatch
+):
+    api, _ = start_node("dmp.example.com")
+    address = f"http://example.com:{api.port}"
+    if problem == "forged":
+        _announce(zone, address, at="scratch.example")
+        [wire] = zone.query_txt_record("_dnsmesh-heartbeat.scratch.example")
+        flipped = wire[:-8] + ("A" if wire[-8] != "A" else "B") + wire[-7:]
+        zone.publish_txt_record("_dnsmesh-heartbeat.dmp.example.com", flipped)
+    elif problem == "expired":
+        _announce(zone, address, age=86500)
+    elif problem == "dns fails":
+
+        def fail(name):
+            raise OSError("no network")
+
+        monkeypatch.setattr(zone, "query_txt_record", fail)
+    _init(address)
+    _register(f"dmp.example.com:{api.port}")
+
+    assert nt.bearer_for_endpoint("http://dmp.example.com")
+    assert nt.bearer_for_endpoint("http://example.com") is None
+
+
+def test_token_is_not_sent_to_a_different_node(home, start_node, zone, capsys):
+    mine, _ = start_node("dmp.example.com")
+    other, _ = start_node("other.example")
+    _announce(zone, f"http://example.com:{other.port}")
+    _init(f"http://example.com:{other.port}")
+    _register(f"dmp.example.com:{mine.port}")
 
     # The token exists, so an empty answer below is a refusal to share it.
-    assert nt.bearer_for_endpoint(f"http://localhost:{mine.port}")
-    assert nt.bearer_for_endpoint(f"http://127.0.0.1:{other.port}") is None
-    assert "will not be sent to 127.0.0.1" in capsys.readouterr().out
+    assert nt.bearer_for_endpoint(f"http://dmp.example.com:{mine.port}")
+    assert nt.bearer_for_endpoint(f"http://example.com:{other.port}") is None
+    assert "will not be sent to example.com" in capsys.readouterr().out
 
 
-def test_a_redirect_does_not_prove_it_is_the_same_node(home, start_node):
+def test_a_redirect_does_not_prove_it_is_the_same_node(home, start_node, zone):
     """An address that only forwards to the node must not get the token."""
     api, _ = start_node("dmp.example.com")
 
     class Forward(BaseHTTPRequestHandler):
         def do_GET(self):  # noqa: N802
             self.send_response(302)
-            self.send_header("Location", f"http://localhost:{api.port}{self.path}")
+            self.send_header(
+                "Location", f"http://dmp.example.com:{api.port}{self.path}"
+            )
             self.end_headers()
 
         def log_message(self, *args):
@@ -141,10 +226,11 @@ def test_a_redirect_does_not_prove_it_is_the_same_node(home, start_node):
     server = HTTPServer(("127.0.0.1", 0), Forward)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
-        _init(f"http://127.0.0.1:{server.server_port}")
-        _register(f"localhost:{api.port}")
-        assert nt.bearer_for_endpoint("http://localhost")
-        assert nt.bearer_for_endpoint("http://127.0.0.1") is None
+        _announce(zone, f"http://example.com:{server.server_port}")
+        _init(f"http://example.com:{server.server_port}")
+        _register(f"dmp.example.com:{api.port}")
+        assert nt.bearer_for_endpoint("http://dmp.example.com")
+        assert nt.bearer_for_endpoint("http://example.com") is None
     finally:
         server.shutdown()
         server.server_close()
@@ -162,23 +248,23 @@ def test_https_registration_does_not_trust_a_plain_http_endpoint(monkeypatch):
 
 def test_missing_token_says_so_and_names_the_hosts(home, start_node, capsys):
     api, _ = start_node("dmp.example.com")
-    _init(f"http://127.0.0.1:{api.port}")
+    _init(f"http://example.com:{api.port}")
     nt.save_token("elsewhere.example", token="secret-value", subject="alice@x")
     capsys.readouterr()
 
     assert _publish() != 0
     err = capsys.readouterr().err
     assert "no token was sent" in err
-    assert "127.0.0.1" in err
+    assert "example.com" in err
     assert "elsewhere.example" in err
-    assert "dnsmesh register --node 127.0.0.1" in err
+    assert "dnsmesh register --node example.com" in err
     assert "secret-value" not in err
 
 
 def test_rejected_token_is_not_reported_as_missing(home, start_node, capsys):
     api, _ = start_node("dmp.example.com")
-    _init(f"http://127.0.0.1:{api.port}")
-    nt.save_token("127.0.0.1", token="dmp_v1_wrong", subject="alice@x")
+    _init(f"http://example.com:{api.port}")
+    nt.save_token("example.com", token="dmp_v1_wrong", subject="alice@x")
     capsys.readouterr()
 
     assert _publish() != 0
@@ -189,8 +275,8 @@ def test_rejected_token_is_not_reported_as_missing(home, start_node, capsys):
 
 def test_expired_token_is_named_as_expired(home, start_node, capsys):
     api, _ = start_node("dmp.example.com")
-    _init(f"http://127.0.0.1:{api.port}")
-    nt.save_token("127.0.0.1", token="t", subject="alice@x", expires_at=1)
+    _init(f"http://example.com:{api.port}")
+    nt.save_token("example.com", token="t", subject="alice@x", expires_at=1)
     capsys.readouterr()
 
     assert _publish() != 0
@@ -199,24 +285,24 @@ def test_expired_token_is_named_as_expired(home, start_node, capsys):
 
 def test_register_saves_the_token_under_the_config_home(home, start_node, tmp_path):
     api, _ = start_node("dmp.example.com")
-    _init(f"http://127.0.0.1:{api.port}")
-    _register(f"localhost:{api.port}")
+    _init(f"http://example.com:{api.port}")
+    _register(f"dmp.example.com:{api.port}")
 
-    assert (home / "tokens" / "localhost.json").exists()
+    assert (home / "tokens" / "dmp.example.com.json").exists()
     assert not (tmp_path / "user" / ".dmp" / "tokens").exists()
 
 
 def test_token_left_in_the_old_place_is_pointed_out(home, start_node, tmp_path, capsys):
     """Before this fix, DMP_CONFIG_HOME users got their token saved there."""
     api, _ = start_node("dmp.example.com")
-    _init(f"http://127.0.0.1:{api.port}")
+    _init(f"http://example.com:{api.port}")
     old = tmp_path / "user" / ".dmp" / "tokens"
     old.mkdir(parents=True)
-    (old / "127.0.0.1.json").write_text(json.dumps({"token": "t"}))
+    (old / "example.com.json").write_text(json.dumps({"token": "t"}))
     capsys.readouterr()
 
     assert _publish() != 0
-    assert str(old / "127.0.0.1.json") in capsys.readouterr().err
+    assert str(old / "example.com.json") in capsys.readouterr().err
 
 
 class TestLinkedEndpoints:
