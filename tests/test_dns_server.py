@@ -16,6 +16,7 @@ import pytest
 
 from dmp.network.memory import InMemoryDNSStore
 from dmp.server.dns_server import DMPDnsServer, _split_for_txt_strings
+from dmp.storage.sqlite_store import SqliteMailboxStore
 
 
 def _free_port() -> int:
@@ -1571,6 +1572,65 @@ class TestDnsUpdate:
         assert response.rcode() == dns.rcode.NOERROR
         remaining = store.query_txt_record("foo.example.com")
         assert remaining == ["keep"]
+
+    def test_replacing_an_empty_rrset_is_not_a_server_failure(self):
+        """Delete-the-RRset-then-add on a name that holds nothing.
+
+        RFC 2136 §3.4.2.3: deleting an RRset that does not exist is a
+        no-op. The store answers False for "nothing matched", and that
+        was read as a failed write, so a client whose records had all
+        expired got SERVFAIL on every replace. Measured on dnsmesh.io,
+        2026-12-23, on a prekey RRset.
+        """
+        store = SqliteMailboxStore(":memory:")
+        server, port = self._server(store)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(dns.name.from_text("foo.example.com."), "TXT")
+            upd.add(dns.name.from_text("foo.example.com."), 300, "TXT", '"new0"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert store.query_txt_record("foo.example.com") == ["new0"]
+
+    def test_deleting_a_value_that_is_not_there_is_not_a_server_failure(self):
+        """RFC 2136 §3.4.2.4: deleting an absent RR is a no-op too."""
+        store = SqliteMailboxStore(":memory:")
+        store.publish_txt_record("foo.example.com", "keep")
+        server, port = self._server(store)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(dns.name.from_text("foo.example.com."), "TXT", '"gone"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.NOERROR
+        assert store.query_txt_record("foo.example.com") == ["keep"]
+
+    def test_a_delete_that_failed_while_the_record_is_still_there_is_servfail(
+        self,
+    ):
+        """The no-op rule must not hide a real failure.
+
+        A writer that answers False while the record is still in the
+        store did not delete it, so the client has to hear SERVFAIL and
+        retry, and nothing after the delete may be applied.
+        """
+
+        class FailingDeletes(InMemoryDNSStore):
+            def delete_txt_record(self, name, value=None):
+                return False
+
+        store = FailingDeletes()
+        store.publish_txt_record("foo.example.com", "old0")
+        server, port = self._server(store)
+        with server:
+            upd = dns.update.UpdateMessage("example.com")
+            upd.delete(dns.name.from_text("foo.example.com."), "TXT", '"old0"')
+            upd.add(dns.name.from_text("foo.example.com."), 300, "TXT", '"new0"')
+            upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+            response = _send_update(upd, port)
+        assert response.rcode() == dns.rcode.SERVFAIL
+        assert store.query_txt_record("foo.example.com") == ["old0"]
 
     def test_authorizer_rejects_per_rr_scope(self):
         """The per-RR authorizer can refuse one record, which rejects
