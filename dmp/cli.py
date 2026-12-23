@@ -3856,7 +3856,11 @@ def cmd_register(args: argparse.Namespace) -> int:
     """
     import requests
 
-    from dmp.client.node_tokens import host_from_endpoint, save_token
+    from dmp.client.node_tokens import (
+        host_from_endpoint,
+        register_command,
+        save_token,
+    )
 
     cfg = _load_config()
     if not cfg.username:
@@ -4011,7 +4015,7 @@ def cmd_register(args: argparse.Namespace) -> int:
             f"  note: your config publishes to {endpoint_host}, and it could not be "
             f"confirmed that this is the same node. The token will not be sent to "
             f"{endpoint_host}. If you publish there, run "
-            f"`dnsmesh register --node {endpoint_host}`."
+            f"`{register_command(endpoint)}`."
         )
         return 0
     print(

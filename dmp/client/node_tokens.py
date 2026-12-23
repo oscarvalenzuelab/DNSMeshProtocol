@@ -80,7 +80,9 @@ def host_from_endpoint(endpoint: str) -> Optional[str]:
     ``_HttpWriter`` auto-attach path: caller passes the full
     endpoint URL, we reduce it to the hostname.
     """
-    if not isinstance(endpoint, str):
+    # The HTTP client ends the host at a backslash and urlsplit does not, so
+    # the two would disagree on which server this is.
+    if not isinstance(endpoint, str) or "\\" in endpoint:
         return None
     try:
         parsed = urlsplit(endpoint if "://" in endpoint else f"http://{endpoint}")
@@ -246,6 +248,8 @@ def list_tokens() -> Iterator[dict]:
 def _records_for(endpoint: str) -> list[dict]:
     """Saved records that may be sent to ``endpoint``, best one first."""
     origin = origin_of(endpoint)
+    if origin is None:
+        return []
 
     def saved_at(body: dict) -> float:
         value = body.get("saved_at")
@@ -302,12 +306,21 @@ def bearer_for_endpoint(endpoint: str) -> Optional[str]:
     return None
 
 
+def register_command(endpoint: str) -> str:
+    """The command that gets a token for the node at ``endpoint``."""
+    parsed = urlsplit(endpoint)
+    # Without any user:password part.
+    command = f"dnsmesh register --node {parsed.netloc.rpartition('@')[2]}"
+    return f"{command} --scheme http" if parsed.scheme == "http" else command
+
+
 def why_no_bearer(endpoint: str) -> str:
     """Explain, for the user, why no token was sent to ``endpoint``."""
     host = host_from_endpoint(endpoint)
-    if host is None:
-        return f"no token was sent: {endpoint!r} has no usable hostname"
-    again = f"Run `dnsmesh register --node {host}` to get one."
+    if host is None or origin_of(endpoint) is None:
+        return f"no token was sent: {endpoint!r} is not a usable address"
+    register = register_command(endpoint)
+    again = f"Run `{register}` to get one."
     if any(_is_expired(body) for body in _records_for(endpoint)):
         return f"no token was sent: the saved token for {host} has expired. {again}"
     home = tokens_home()
@@ -321,5 +334,5 @@ def why_no_bearer(endpoint: str) -> str:
     old = _default_tokens_home() / f"{host}.json"
     chosen = os.environ.get("DMP_TOKENS_HOME", "").strip()
     if not chosen and old.parent != home and old.exists():
-        return f"{message}. There is one in {old}: move it to {home}, or run `dnsmesh register --node {host}` again."
+        return f"{message}. There is one in {old}: move it to {home}, or run `{register}` again."
     return f"{message}. {again}"

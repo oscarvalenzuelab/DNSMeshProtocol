@@ -72,8 +72,8 @@ A node can have two addresses, such as `dnsmesh.io` and `dmp.dnsmesh.io`.
 If your config publishes to a different address than the one you register
 at, `dnsmesh register` checks that both are the same node, and then the
 token works at both. The zone has to name that address in DNS, and the
-address has to answer with the same node name. If it cannot confirm that, it says so and the token is
-only sent to the address you registered at.
+address has to answer with the same node name. If it cannot confirm that,
+it says so, and the token is only sent to the host you registered at.
 
 If you set `DMP_CONFIG_HOME` or `--config-home`, tokens are saved in the
 `tokens` directory inside it instead of `~/.dmp/tokens`. `DMP_TOKENS_HOME`

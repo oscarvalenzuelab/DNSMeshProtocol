@@ -266,7 +266,7 @@ def test_missing_token_says_so_and_names_the_hosts(home, start_node, capsys):
     assert "no token was sent" in err
     assert "example.com" in err
     assert "elsewhere.example" in err
-    assert "dnsmesh register --node example.com" in err
+    assert f"`dnsmesh register --node example.com:{api.port} --scheme http`" in err
     assert "secret-value" not in err
 
 
@@ -407,3 +407,25 @@ class TestLinkedEndpoints:
         (path.parent / "damaged.example.json").write_bytes(junk)
         assert nt.bearer_for_endpoint("https://b.example") == "t"
         assert nt.bearer_for_endpoint("https://damaged.example") is None
+
+    def test_a_url_the_http_client_reads_differently_gets_no_token(self):
+        """requests connects to evil.example here, urlsplit says a.example."""
+        nt.save_token(
+            "b.example", token="t", subject="a@x", endpoints=["https://a.example"]
+        )
+        nt.save_token("a.example", token="d", subject="a@x")
+        assert nt.bearer_for_endpoint("https://evil.example\\@a.example/") is None
+
+    @pytest.mark.parametrize(
+        "endpoint, command",
+        [
+            ("https://a.example", "dnsmesh register --node a.example"),
+            ("https://u:pw@a.example:8443/x", "dnsmesh register --node a.example:8443"),
+            (
+                "http://a.example:8080",
+                "dnsmesh register --node a.example:8080 --scheme http",
+            ),
+        ],
+    )
+    def test_the_suggested_command_goes_to_the_same_address(self, endpoint, command):
+        assert f"`{command}`" in nt.why_no_bearer(endpoint)
