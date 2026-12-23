@@ -10,8 +10,8 @@ without every CLI command having to wire it explicitly.
 Design anchor: ``docs/design/multi-tenant-auth.md`` (§ "Client-side
 onboarding").
 
-One file per node hostname under ``$DMP_TOKENS_HOME`` (default
-``~/.dmp/tokens``), mode 0600. Files are JSON so an operator
+One file per node hostname, mode 0600, in the directory
+:func:`tokens_home` picks. Files are JSON so an operator
 eyeballing them can read the subject/expiry without launching a
 tool. The raw token material is stored in plaintext — if an
 attacker has read access to ``$HOME`` we have bigger problems than
@@ -33,16 +33,22 @@ from urllib.parse import urlsplit
 
 
 def tokens_home() -> Path:
-    """Resolve the tokens directory, respecting ``DMP_TOKENS_HOME``.
+    """Resolve the tokens directory.
 
-    Matches the shape of other DMP config env vars. Fresh-install
-    layout:
-        ~/.dmp/config.yaml
-        ~/.dmp/tokens/<host>.json
+    ``DMP_TOKENS_HOME`` wins. Otherwise the tokens sit beside the config:
+    ``$DMP_CONFIG_HOME/tokens``, or ``~/.dmp/tokens`` when neither is set.
     """
     env = os.environ.get("DMP_TOKENS_HOME", "").strip()
     if env:
         return Path(env).expanduser()
+    config_home = os.environ.get("DMP_CONFIG_HOME")
+    if config_home:
+        # Taken as it is, the way the CLI finds config.yaml in it.
+        return Path(config_home) / "tokens"
+    return _default_tokens_home()
+
+
+def _default_tokens_home() -> Path:
     return Path.home() / ".dmp" / "tokens"
 
 
@@ -101,10 +107,14 @@ def save_token(
     subject: str,
     expires_at: Optional[int] = None,
     registered_spk: Optional[str] = None,
+    endpoints: Iterable[str] = (),
 ) -> Path:
     """Persist a token for ``hostname``. Mode 0600, atomic write.
 
     Overwrites any existing file for the same hostname.
+
+    ``endpoints`` are other hostnames of the same node. The token is sent to
+    them too, so the caller must have checked that they are that node.
     """
     target = _path_for(hostname)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -124,6 +134,7 @@ def save_token(
         "expires_at": expires_at,
         "registered_spk": registered_spk,
         "saved_at": int(time.time()),
+        "endpoints": sorted({_sanitize_hostname(e) for e in endpoints}),
     }
     tmp = target.with_suffix(".json.tmp")
     # Open the tmp file with mode 0600 from the very first syscall
@@ -209,38 +220,72 @@ def list_tokens() -> Iterator[dict]:
             yield body
 
 
+def _records_for(host: str) -> list[dict]:
+    """Saved records that may be sent to ``host``, newest first."""
+    direct = load_token(host)
+    found = [direct] if direct is not None else []
+    for body in list_tokens():
+        linked = body.get("endpoints")
+        if isinstance(linked, list) and host in linked:
+            found.append(body)
+
+    def saved_at(body: dict) -> float:
+        value = body.get("saved_at")
+        return value if isinstance(value, (int, float)) else 0
+
+    # Registering again revokes the token before it, so the newest is the one
+    # that still works. The sort is stable: on a tie the direct one stays first.
+    return sorted(found, key=saved_at, reverse=True)
+
+
+def _is_expired(body: dict) -> bool:
+    """Whether the token is past its expiry, allowing for clock skew.
+
+    Sending a token that is long expired is a guaranteed 401. A client whose
+    clock is a few seconds fast must not refuse a valid one, though, so inside
+    five minutes the server decides. No ``expires_at`` means it never expires.
+    """
+    exp = body.get("expires_at")
+    if not isinstance(exp, (int, float)) or exp <= 0:
+        return False
+    return time.time() >= exp + 300
+
+
 def bearer_for_endpoint(endpoint: str) -> Optional[str]:
     """Look up the token material for an endpoint URL.
 
-    Used by the ``_HttpWriter`` auto-attach path:
-        token = bearer_for_endpoint("http://dmp.example.com:443/")
-        -> "dmp_v1_..." if ~/.dmp/tokens/dmp.example.com.json exists,
-           else None.
+    Used by the ``_HttpWriter`` auto-attach path. Finds a token registered at
+    this host, or one registered at another address of the same node (see
+    ``endpoints`` in :func:`save_token`).
 
-    Silently returns ``None`` on any lookup failure — callers fall
-    through to their existing bearer source (env var / config).
+    Returns ``None`` when there is none to send. :func:`why_no_bearer` says
+    why.
     """
     host = host_from_endpoint(endpoint)
     if host is None:
         return None
-    body = load_token(host)
-    if body is None:
-        return None
-    token = body.get("token")
-    if not isinstance(token, str) or not token:
-        return None
-    # Soft expiry check with clock-skew grace. If the file says
-    # expires_at is deep in the past, refuse — sending it is a
-    # guaranteed server-side 401 and an eager client-side reject
-    # gives a cleaner CLI error. BUT: a client whose clock is a
-    # few seconds fast (or a server whose clock is a few seconds
-    # slow) would turn a perfectly valid token into a local
-    # false-negative. Allow a 5-minute grace window and let the
-    # server be authoritative for anything inside it.
-    # `None` expires_at means "unknown / never expires".
-    exp = body.get("expires_at")
-    if isinstance(exp, (int, float)) and exp > 0:
-        grace = 300  # seconds of client/server clock-skew tolerance
-        if time.time() >= exp + grace:
-            return None
-    return token
+    for body in _records_for(host):
+        token = body.get("token")
+        if isinstance(token, str) and token and not _is_expired(body):
+            return token
+    return None
+
+
+def why_no_bearer(endpoint: str) -> str:
+    """Explain, for the user, why no token was sent to ``endpoint``."""
+    host = host_from_endpoint(endpoint)
+    if host is None:
+        return f"no token was sent: {endpoint!r} has no usable hostname"
+    again = f"Run `dnsmesh register --node {host}` to get one."
+    if any(_is_expired(body) for body in _records_for(host)):
+        return f"no token was sent: the saved token for {host} has expired. {again}"
+    home = tokens_home()
+    message = f"no token was sent: there is none for {host} in {home}"
+    others = sorted({str(b["node"]) for b in list_tokens() if b.get("node")})
+    if others:
+        message += f" (saved tokens are for: {', '.join(others)})"
+    # Older versions ignored DMP_CONFIG_HOME when they saved a token.
+    old = _default_tokens_home() / f"{host}.json"
+    if old.parent != home and old.exists():
+        return f"{message}. There is one in {old}: move it to {home}, or run `dnsmesh register --node {host}` again."
+    return f"{message}. {again}"
