@@ -1477,6 +1477,58 @@ class TestDnsUpdate:
         assert response.tsig[0].mac == b""
         assert store.query_txt_record("foo.example.com") is None
 
+    @pytest.mark.parametrize(
+        "client_key_name, expected_error",
+        [("other.", dns.rcode.BADKEY), ("alice.", dns.rcode.BADSIG)],
+    )
+    def test_tsig_error_reply_to_an_edns_request_ends_with_the_tsig(
+        self, client_key_name, expected_error
+    ):
+        """A rejected UPDATE that carried an EDNS OPT record gets a reply
+        whose TSIG is the LAST record, after the echoed OPT.
+
+        RFC 8945 §5.1: the TSIG "MUST be the last record in the additional
+        data section". The error reply used to append its TSIG to the
+        additional section, and dnspython writes the OPT after every
+        additional RRset, so the OPT landed behind it. hickory-dns, the
+        Rust client the desktop app uses, rejects that reply with
+        "record after TSIG or SIG(0)", and the user saw a decoding error
+        instead of BADSIG. Every UPDATE that client sends carries EDNS.
+
+        The two tests above send no OPT, so they could not see this.
+        Parsing with ``keyring=False`` is the check: dnspython refuses a
+        TSIG that is not last with ``BadTSIG``.
+        """
+        store = InMemoryDNSStore()
+        port = _free_port()
+        with DMPDnsServer(
+            store,
+            host="127.0.0.1",
+            port=port,
+            writer=store,
+            tsig_keyring=_keyring(name="alice.", secret=b"\x11" * 32),
+            allowed_zones=("example.com",),
+        ):
+            upd = dns.update.UpdateMessage("example.com")
+            upd.use_edns(0, payload=1232)
+            upd.add(dns.name.from_text("foo.example.com."), 300, "TXT", '"x"')
+            upd.use_tsig(
+                _keyring(name=client_key_name, secret=b"\x22" * 32),
+                keyname=dns.name.from_text(client_key_name),
+            )
+            wire = _send_update_raw(upd, port)
+
+        response = dns.message.from_wire(wire, keyring=False)
+        assert response.rcode() == dns.rcode.NOTAUTH
+        # The OPT is still echoed (RFC 6891 §7), not dropped to dodge
+        # the ordering.
+        assert response.edns == 0
+        assert response.had_tsig
+        assert response.keyname == dns.name.from_text(client_key_name)
+        assert response.tsig[0].error == expected_error
+        assert response.tsig[0].mac == b""
+        assert store.query_txt_record("foo.example.com") is None
+
     def test_zone_outside_allowed_list_is_notauth(self):
         """A signed UPDATE for a zone we don't claim authority for
         must be rejected even when the TSIG key is valid."""
