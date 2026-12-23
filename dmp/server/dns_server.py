@@ -1142,12 +1142,17 @@ def _tsig_error_response(data: bytes, exc: BaseException) -> Optional[bytes]:
             error=error_code,
             other=b"",
         )
-        # A TSIG RR lives in ADDITIONAL with TTL 0 (RFC 8945 §4.2) and
-        # is appended directly: ``use_tsig`` would try to sign, which
+        # The TSIG RR goes in the message's TSIG slot, not in
+        # ``additional``. ``to_wire`` writes the OPT after every
+        # additional RRset and the TSIG slot after the OPT, and RFC 8945
+        # §5.1 requires the TSIG to be the last record. Appended to
+        # ``additional``, it came out ahead of the echoed OPT whenever
+        # the request used EDNS, and hickory-dns refused the whole reply
+        # ("record after TSIG or SIG(0)"). ``want_tsig_sign = False``
+        # writes it as given: ``use_tsig`` would try to sign, which
         # needs a secret we may not hold and a MAC we must not send.
-        response.additional.append(
-            dns.rrset.from_rdata(unverified.keyname, 0, tsig_rdata)
-        )
+        response.tsig = dns.rrset.from_rdata(unverified.keyname, 0, tsig_rdata)
+        response.want_tsig_sign = False
         return response.to_wire()
     except Exception:
         log.debug("could not build a TSIG error response", exc_info=True)
