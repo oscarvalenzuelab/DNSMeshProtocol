@@ -1668,8 +1668,8 @@ class TestDnsUpdate:
         """
 
         class FailingDeletes(InMemoryDNSStore):
-            # The op-by-op path is what writers without a batch apply
-            # (FanoutWriter) still take, so this store opts out of it.
+            # This store opts out of batch apply so the test exercises the
+            # op-by-op path, which writers without one (FanoutWriter) take.
             apply_txt_ops = None
 
             def delete_txt_record(self, name, value=None):

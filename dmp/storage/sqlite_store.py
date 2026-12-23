@@ -308,10 +308,14 @@ class SqliteMailboxStore(DNSRecordStore):
                             )
                     else:
                         raise ValueError(f"unusable op {op!r} for {name}")
+                self._conn.execute("COMMIT")
             except Exception:
-                self._conn.execute("ROLLBACK")
+                # COMMIT itself can fail (I/O error, disk full). Whatever
+                # failed, leave no transaction open: one left open would
+                # make every later UPDATE fail at BEGIN.
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
                 return False
-            self._conn.execute("COMMIT")
         return True
 
     def query_txt_record(self, name: str) -> Optional[List[str]]:

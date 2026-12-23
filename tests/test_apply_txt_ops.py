@@ -64,3 +64,56 @@ def test_apply_txt_ops_unknown_op_fails_whole(store):
     )
     assert ok is False
     assert store.query_txt_record("prekeys.x") == ["a"]
+
+
+def test_sqlite_rolls_back_a_real_failure_and_accepts_a_retry(tmp_path):
+    """A database error after the delete has run must undo the delete."""
+    s = SqliteMailboxStore(str(tmp_path / "records.db"))
+    try:
+        s.publish_txt_record("prekeys.x", "a", ttl=60)
+        s._conn.execute(
+            "CREATE TRIGGER boom BEFORE INSERT ON records "
+            "WHEN NEW.value = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+        )
+        ops = [("delete", "prekeys.x", "a", 60), ("add", "prekeys.x", "boom", 60)]
+        assert s.apply_txt_ops(ops) is False
+        assert s.query_txt_record("prekeys.x") == ["a"]
+
+        s._conn.execute("DROP TRIGGER boom")
+        assert s.apply_txt_ops(
+            [("delete", "prekeys.x", "a", 60), ("add", "prekeys.x", "c", 60)]
+        )
+        assert s.query_txt_record("prekeys.x") == ["c"]
+    finally:
+        s.close()
+
+
+def test_sqlite_failed_commit_is_false_and_leaves_no_open_transaction(tmp_path):
+    """COMMIT itself can fail (disk full, I/O error). That must answer
+    False with the old records intact, not raise and leave the connection
+    inside a transaction that blocks every later UPDATE."""
+    s = SqliteMailboxStore(str(tmp_path / "records.db"))
+    real = s._conn
+
+    class CommitFails:
+        def __getattr__(self, attr):
+            return getattr(real, attr)
+
+        def execute(self, sql, *args):
+            if sql.strip().upper() == "COMMIT":
+                raise RuntimeError("disk I/O error")
+            return real.execute(sql, *args)
+
+    try:
+        s.publish_txt_record("prekeys.x", "a", ttl=60)
+        s._conn = CommitFails()
+        ops = [("delete", "prekeys.x", "a", 60), ("add", "prekeys.x", "b", 60)]
+        assert s.apply_txt_ops(ops) is False
+        s._conn = real
+        assert not real.in_transaction
+        assert s.query_txt_record("prekeys.x") == ["a"]
+        assert s.apply_txt_ops(ops)
+        assert s.query_txt_record("prekeys.x") == ["b"]
+    finally:
+        s._conn = real
+        s.close()
