@@ -76,7 +76,8 @@ address has to answer with the same node name. If it cannot confirm that, it say
 only sent to the address you registered at.
 
 If you set `DMP_CONFIG_HOME` or `--config-home`, tokens are saved in the
-`tokens` directory inside it instead of `~/.dmp/tokens`.
+`tokens` directory inside it instead of `~/.dmp/tokens`. `DMP_TOKENS_HOME`
+overrides both.
 
 ## What can go wrong
 

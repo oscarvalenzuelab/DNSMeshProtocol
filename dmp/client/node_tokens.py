@@ -95,6 +95,29 @@ def host_from_endpoint(endpoint: str) -> Optional[str]:
         return None
 
 
+def origin_of(endpoint: str) -> Optional[str]:
+    """Scheme, host and port of an endpoint URL, or ``None``.
+
+    A link to another address is stored and matched as this, so a token that
+    was cleared for ``https://a.example`` is not sent to ``http://a.example``
+    or to another port on it.
+    """
+    host = host_from_endpoint(endpoint)
+    if host is None or "://" not in endpoint:
+        return None
+    try:
+        parsed = urlsplit(endpoint)
+        port = parsed.port or {"https": 443, "http": 80}.get(parsed.scheme)
+    except ValueError:
+        return None
+    return f"{parsed.scheme}://{host}:{port}" if port else None
+
+
+# What reading a damaged token file can raise. ValueError covers bad JSON and
+# bad UTF-8. One bad file must not stop publishing with the others.
+_UNREADABLE = (OSError, ValueError, RecursionError)
+
+
 def _path_for(hostname: str) -> Path:
     safe = _sanitize_hostname(hostname)
     return tokens_home() / f"{safe}.json"
@@ -113,8 +136,8 @@ def save_token(
 
     Overwrites any existing file for the same hostname.
 
-    ``endpoints`` are other hostnames of the same node. The token is sent to
-    them too, so the caller must have checked that they are that node.
+    ``endpoints`` are URLs of other addresses of the same node. The token is
+    sent to them too, so the caller must have checked that they are that node.
     """
     target = _path_for(hostname)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -134,7 +157,7 @@ def save_token(
         "expires_at": expires_at,
         "registered_spk": registered_spk,
         "saved_at": int(time.time()),
-        "endpoints": sorted({_sanitize_hostname(e) for e in endpoints}),
+        "endpoints": sorted({o for e in endpoints if (o := origin_of(e))}),
     }
     tmp = target.with_suffix(".json.tmp")
     # Open the tmp file with mode 0600 from the very first syscall
@@ -183,7 +206,7 @@ def load_token(hostname: str) -> Optional[dict]:
     try:
         with open(path, encoding="utf-8") as f:
             body = json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except _UNREADABLE:
         return None
     if not isinstance(body, dict) or "token" not in body:
         return None
@@ -214,28 +237,39 @@ def list_tokens() -> Iterator[dict]:
         try:
             with open(path, encoding="utf-8") as f:
                 body = json.load(f)
-        except (OSError, json.JSONDecodeError):
+        except _UNREADABLE:
             continue
         if isinstance(body, dict) and "token" in body:
             yield body
 
 
-def _records_for(host: str) -> list[dict]:
-    """Saved records that may be sent to ``host``, newest first."""
-    direct = load_token(host)
-    found = [direct] if direct is not None else []
-    for body in list_tokens():
-        linked = body.get("endpoints")
-        if isinstance(linked, list) and host in linked:
-            found.append(body)
+def _records_for(endpoint: str) -> list[dict]:
+    """Saved records that may be sent to ``endpoint``, best one first."""
+    origin = origin_of(endpoint)
 
     def saved_at(body: dict) -> float:
         value = body.get("saved_at")
         return value if isinstance(value, (int, float)) else 0
 
-    # Registering again revokes the token before it, so the newest is the one
-    # that still works. The sort is stable: on a tie the direct one stays first.
-    return sorted(found, key=saved_at, reverse=True)
+    linked = [
+        body
+        for body in list_tokens()
+        if isinstance(body.get("endpoints"), list) and origin in body["endpoints"]
+    ]
+    linked.sort(key=saved_at, reverse=True)
+    host = host_from_endpoint(endpoint)
+    direct = load_token(host) if host else None
+    if direct is None:
+        return linked
+    # Registering the same subject again revokes its token before, so a newer
+    # link for it goes first. Another subject's token never replaces this one.
+    newer = [
+        body
+        for body in linked
+        if body.get("subject") == direct.get("subject")
+        and saved_at(body) > saved_at(direct)
+    ]
+    return newer + [direct]
 
 
 def _is_expired(body: dict) -> bool:
@@ -261,10 +295,7 @@ def bearer_for_endpoint(endpoint: str) -> Optional[str]:
     Returns ``None`` when there is none to send. :func:`why_no_bearer` says
     why.
     """
-    host = host_from_endpoint(endpoint)
-    if host is None:
-        return None
-    for body in _records_for(host):
+    for body in _records_for(endpoint):
         token = body.get("token")
         if isinstance(token, str) and token and not _is_expired(body):
             return token
@@ -277,15 +308,18 @@ def why_no_bearer(endpoint: str) -> str:
     if host is None:
         return f"no token was sent: {endpoint!r} has no usable hostname"
     again = f"Run `dnsmesh register --node {host}` to get one."
-    if any(_is_expired(body) for body in _records_for(host)):
+    if any(_is_expired(body) for body in _records_for(endpoint)):
         return f"no token was sent: the saved token for {host} has expired. {again}"
     home = tokens_home()
     message = f"no token was sent: there is none for {host} in {home}"
-    others = sorted({str(b["node"]) for b in list_tokens() if b.get("node")})
+    # File names, not file contents, which could hold anything.
+    others = sorted(path.stem for path in home.glob("*.json"))
     if others:
         message += f" (saved tokens are for: {', '.join(others)})"
-    # Older versions ignored DMP_CONFIG_HOME when they saved a token.
+    # Older versions ignored DMP_CONFIG_HOME when they saved a token. With
+    # DMP_TOKENS_HOME set they did not, so a file there is somebody else's.
     old = _default_tokens_home() / f"{host}.json"
-    if old.parent != home and old.exists():
+    chosen = os.environ.get("DMP_TOKENS_HOME", "").strip()
+    if not chosen and old.parent != home and old.exists():
         return f"{message}. There is one in {old}: move it to {home}, or run `dnsmesh register --node {host}` again."
     return f"{message}. {again}"

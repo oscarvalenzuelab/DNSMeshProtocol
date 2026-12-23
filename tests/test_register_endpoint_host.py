@@ -15,6 +15,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 import pytest
+import requests
 
 from dmp import cli
 from dmp.client import node_tokens as nt
@@ -97,7 +98,7 @@ def zone(monkeypatch):
     return store
 
 
-def _announce(zone, endpoint: str, *, at: str = "dmp.example.com", age: int = 0):
+def _announce(zone, endpoint: str, *, serves: str = "dmp.example.com", age: int = 0):
     """Publish the signed record that names the zone's own API address."""
     crypto = DMPCrypto.from_passphrase("operator", salt=b"0" * 32)
     ts = int(time.time()) - age
@@ -107,9 +108,9 @@ def _announce(zone, endpoint: str, *, at: str = "dmp.example.com", age: int = 0)
         version="0.9.5",
         ts=ts,
         exp=ts + 86400,
-        claim_provider_zone=at,
+        claim_provider_zone=serves,
     ).sign(crypto)
-    assert zone.publish_txt_record(f"_dnsmesh-heartbeat.{at}", wire)
+    assert zone.publish_txt_record("_dnsmesh-heartbeat.dmp.example.com", wire)
 
 
 def _init(endpoint: str) -> None:
@@ -166,20 +167,26 @@ def test_an_address_that_only_claims_to_be_the_node_gets_nothing(
     _register(f"dmp.example.com:{mine.port}")
 
     assert nt.bearer_for_endpoint("http://dmp.example.com")
-    assert nt.bearer_for_endpoint("http://example.com") is None
+    assert nt.bearer_for_endpoint(f"http://example.com:{liar.port}") is None
 
 
-@pytest.mark.parametrize("problem", ["missing", "forged", "expired", "dns fails"])
+@pytest.mark.parametrize(
+    "problem", ["missing", "forged", "other zone", "expired", "dns fails"]
+)
 def test_no_link_without_a_good_record_in_the_zone(
     home, start_node, zone, problem, monkeypatch
 ):
     api, _ = start_node("dmp.example.com")
     address = f"http://example.com:{api.port}"
     if problem == "forged":
-        _announce(zone, address, at="scratch.example")
-        [wire] = zone.query_txt_record("_dnsmesh-heartbeat.scratch.example")
+        _announce(zone, address)
+        [name] = zone.list_names()
+        [wire] = zone.query_txt_record(name)
         flipped = wire[:-8] + ("A" if wire[-8] != "A" else "B") + wire[-7:]
-        zone.publish_txt_record("_dnsmesh-heartbeat.dmp.example.com", flipped)
+        zone.delete_txt_record(name)
+        zone.publish_txt_record(name, flipped)
+    elif problem == "other zone":
+        _announce(zone, address, serves="scratch.example")
     elif problem == "expired":
         _announce(zone, address, age=86500)
     elif problem == "dns fails":
@@ -192,7 +199,7 @@ def test_no_link_without_a_good_record_in_the_zone(
     _register(f"dmp.example.com:{api.port}")
 
     assert nt.bearer_for_endpoint("http://dmp.example.com")
-    assert nt.bearer_for_endpoint("http://example.com") is None
+    assert nt.bearer_for_endpoint(address) is None
 
 
 def test_token_is_not_sent_to_a_different_node(home, start_node, zone, capsys):
@@ -230,7 +237,9 @@ def test_a_redirect_does_not_prove_it_is_the_same_node(home, start_node, zone):
         _init(f"http://example.com:{server.server_port}")
         _register(f"dmp.example.com:{api.port}")
         assert nt.bearer_for_endpoint("http://dmp.example.com")
-        assert nt.bearer_for_endpoint("http://example.com") is None
+        assert (
+            nt.bearer_for_endpoint(f"http://example.com:{server.server_port}") is None
+        )
     finally:
         server.shutdown()
         server.server_close()
@@ -261,16 +270,41 @@ def test_missing_token_says_so_and_names_the_hosts(home, start_node, capsys):
     assert "secret-value" not in err
 
 
-def test_rejected_token_is_not_reported_as_missing(home, start_node, capsys):
+def test_rejected_token_is_not_reported_as_missing(
+    home, start_node, capsys, monkeypatch
+):
     api, _ = start_node("dmp.example.com")
     _init(f"http://example.com:{api.port}")
     nt.save_token("example.com", token="dmp_v1_wrong", subject="alice@x")
     capsys.readouterr()
+    sent = []
+    post = requests.post
+
+    def spy(url, **kwargs):
+        sent.append(kwargs["headers"])
+        return post(url, **kwargs)
+
+    monkeypatch.setattr(requests, "post", spy)
 
     assert _publish() != 0
+    assert sent == [{"Authorization": "Bearer dmp_v1_wrong"}]
     err = capsys.readouterr().err
     assert "HTTP 401" in err
     assert "no token was sent" not in err
+
+
+def test_the_token_is_kept_when_the_link_check_breaks(home, start_node, monkeypatch):
+    """The node has already revoked the one before, so losing it locks out."""
+    api, _ = start_node("dmp.example.com")
+
+    def broken(config):
+        raise RuntimeError("bad resolver settings")
+
+    _init(f"http://example.com:{api.port}")
+    monkeypatch.setattr(cli, "_make_reader", broken)
+    with pytest.raises(RuntimeError):
+        _register(f"dmp.example.com:{api.port}")
+    assert nt.bearer_for_endpoint("http://dmp.example.com")
 
 
 def test_expired_token_is_named_as_expired(home, start_node, capsys):
@@ -325,17 +359,21 @@ class TestLinkedEndpoints:
             times["linked"],
             "b.example",
             "linked",
-            endpoints=["a.example"],
+            endpoints=["https://a.example"],
         )
         assert nt.bearer_for_endpoint("https://a.example") == newest
 
     def test_forgetting_the_token_also_ends_the_link(self):
-        nt.save_token("b.example", token="t", subject="a@x", endpoints=["a.example"])
+        nt.save_token(
+            "b.example", token="t", subject="a@x", endpoints=["https://a.example"]
+        )
         assert nt.bearer_for_endpoint("https://a.example") == "t"
         nt.delete_token("b.example")
         assert nt.bearer_for_endpoint("https://a.example") is None
 
-    @pytest.mark.parametrize("bad", ["a.example", {"a.example": 1}, 7, None])
+    @pytest.mark.parametrize(
+        "bad", ["https://a.example:443", {"https://a.example:443": 1}, 7, None]
+    )
     def test_a_malformed_link_is_ignored(self, bad):
         path = nt.save_token("b.example", token="t", subject="a@x")
         body = json.loads(path.read_text())
@@ -343,3 +381,29 @@ class TestLinkedEndpoints:
         path.write_text(json.dumps(body))
         assert nt.bearer_for_endpoint("https://b.example") == "t"
         assert nt.bearer_for_endpoint("https://a.example") is None
+
+    def test_a_link_is_only_for_the_address_that_was_checked(self):
+        nt.save_token(
+            "b.example", token="t", subject="a@x", endpoints=["https://a.example"]
+        )
+        assert nt.bearer_for_endpoint("https://a.example:443/") == "t"
+        assert nt.bearer_for_endpoint("http://a.example") is None
+        assert nt.bearer_for_endpoint("https://a.example:8443") is None
+
+    def test_another_users_link_does_not_replace_your_token(self, monkeypatch):
+        self._save(monkeypatch, 100, "a.example", "mine")
+        monkeypatch.setattr(nt.time, "time", lambda: 200)
+        nt.save_token(
+            "b.example",
+            token="theirs",
+            subject="bob@x",
+            endpoints=["https://a.example"],
+        )
+        assert nt.bearer_for_endpoint("https://a.example") == "mine"
+
+    @pytest.mark.parametrize("junk", [b"\xff", b"[" * 200_000, b"{", b"[]"])
+    def test_a_damaged_file_does_not_stop_the_others(self, junk):
+        path = nt.save_token("b.example", token="t", subject="a@x")
+        (path.parent / "damaged.example.json").write_bytes(junk)
+        assert nt.bearer_for_endpoint("https://b.example") == "t"
+        assert nt.bearer_for_endpoint("https://damaged.example") is None

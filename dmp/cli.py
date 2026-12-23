@@ -3797,21 +3797,19 @@ def _endpoint_is_node(endpoint: str, node_name: str, scheme: str) -> bool:
             f"{url}/v1/registration/challenge", timeout=10, allow_redirects=False
         )
         body = r.json() if r.status_code == 200 else None
-    except (requests.RequestException, ValueError):
+    except (requests.RequestException, ValueError, RecursionError):
         return False
     return isinstance(body, dict) and body.get("node") == node_name
 
 
-def _zone_names_endpoint(
-    reader: DNSRecordReader, zone: str, endpoint_host: str
-) -> bool:
-    """Whether the DNS of ``zone`` says its node is reached at ``endpoint_host``.
+def _zone_names_endpoint(reader: DNSRecordReader, zone: str, endpoint: str) -> bool:
+    """Whether the DNS of ``zone`` says its node is reached at ``endpoint``.
 
     Nodes publish a signed heartbeat with the address of their HTTP API in the
     zone they serve. Only whoever runs the zone can put one there, so another
     server cannot claim the token by pretending to be the node.
     """
-    from dmp.client.node_tokens import host_from_endpoint
+    from dmp.client.node_tokens import origin_of
     from dmp.core.heartbeat import HeartbeatRecord
     from dmp.server.heartbeat_worker import heartbeat_rrset_name
 
@@ -3820,11 +3818,16 @@ def _zone_names_endpoint(
     except Exception:
         # The reader can fail in many ways. None of them is a yes.
         return False
+    origin = origin_of(endpoint)
     for wire in values:
         # A resolver may have cached the record, so its age is fine as long as
         # it has not expired.
         rec = HeartbeatRecord.parse_and_verify(wire, ts_skew_seconds=7 * 86400)
-        if rec is not None and host_from_endpoint(rec.endpoint) == endpoint_host:
+        if rec is None or origin is None or origin_of(rec.endpoint) != origin:
+            continue
+        # Set when the node serves a zone. A record copied here from another
+        # zone does not speak for this one.
+        if rec.claim_provider_zone.lower() in ("", zone.lower()):
             return True
     return False
 
@@ -3969,25 +3972,33 @@ def cmd_register(args: argparse.Namespace) -> int:
     if not isinstance(token, str) or not token:
         _die(2, f"confirm returned no token: {body!r}")
 
+    def save(endpoints: Sequence[str]) -> Path:
+        return save_token(
+            token_host,
+            token=token,
+            subject=body.get("subject", subject),
+            expires_at=body.get("expires_at"),
+            registered_spk=spk_hex,
+            endpoints=endpoints,
+        )
+
+    # Save before anything else can fail: the node has already revoked the
+    # token this one replaces.
+    path = save([])
     # The config may publish to another address of this node. All live nodes
     # have two, such as dnsmesh.io and dmp.dnsmesh.io.
-    endpoint_host = host_from_endpoint(cfg.endpoint or "")
+    endpoint = _normalize_endpoint(cfg.endpoint or "")
+    endpoint_host = host_from_endpoint(endpoint)
     elsewhere = endpoint_host is not None and endpoint_host != token_host
     linked = (
         elsewhere
         and _zone_names_endpoint(
-            _make_reader(cfg), subject.rpartition("@")[2], endpoint_host
+            _make_reader(cfg), subject.rpartition("@")[2], endpoint
         )
-        and _endpoint_is_node(cfg.endpoint, node_hostname, args.scheme)
+        and _endpoint_is_node(endpoint, node_hostname, args.scheme)
     )
-    path = save_token(
-        token_host,
-        token=token,
-        subject=body.get("subject", subject),
-        expires_at=body.get("expires_at"),
-        registered_spk=spk_hex,
-        endpoints=[endpoint_host] if linked else [],
-    )
+    if linked:
+        save([endpoint])
     print(f"registered {subject} on {node_host}")
     print(f"  token saved to {path} (mode 0600)")
     if body.get("expires_at"):
