@@ -7,6 +7,11 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.4] — 2026-12-22 — A refused key is reported as one
+
+### Fixed
+- When a DNS UPDATE fails TSIG verification, the NOTAUTH reply now ends with its TSIG record, as RFC 8945 §5.1 requires. For a request that used EDNS, the echoed OPT record used to come after the TSIG. A strict client then rejected the whole reply as malformed, so a user with a stale secret saw a decoding error instead of BADSIG or BADKEY (#264).
+
 ## [0.9.3] — 2026-12-22 — A delete frees the slots its own update then fills
 
 ### Fixed
