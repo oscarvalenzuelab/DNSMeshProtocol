@@ -318,7 +318,8 @@ def why_no_bearer(endpoint: str) -> str:
     """Explain, for the user, why no token was sent to ``endpoint``."""
     host = host_from_endpoint(endpoint)
     if host is None or origin_of(endpoint) is None:
-        return f"no token was sent: {endpoint!r} is not a usable address"
+        # Not shown, because it could hold a password.
+        return "no token was sent: the endpoint in your config is not a usable address"
     register = register_command(endpoint)
     again = f"Run `{register}` to get one."
     if any(_is_expired(body) for body in _records_for(endpoint)):

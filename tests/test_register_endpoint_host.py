@@ -430,3 +430,8 @@ class TestLinkedEndpoints:
     )
     def test_the_suggested_command_goes_to_the_same_address(self, endpoint, command):
         assert f"`{command}`" in nt.why_no_bearer(endpoint)
+
+    def test_a_password_in_a_bad_endpoint_is_not_shown(self):
+        message = nt.why_no_bearer("https://alice:hunter2@a.example:bad/?t=private")
+        assert "not a usable address" in message
+        assert "hunter2" not in message and "private" not in message
