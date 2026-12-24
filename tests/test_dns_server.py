@@ -1946,6 +1946,65 @@ class TestDnsUpdate:
             response = _send_update(upd, port)
         assert response.rcode() == dns.rcode.REFUSED
 
+    # A prekey must outlive a recipient who does not open the app for a
+    # few days, or senders have nothing to encrypt to but the long-term key.
+    PREKEY_OWNER = "prekeys.id-0123456789ab.example.com"
+    WEEK = 7 * 86400
+
+    def _add_with_ttl(self, owner, ttl):
+        upd = dns.update.UpdateMessage("example.com")
+        upd.add(dns.name.from_text(owner + "."), ttl, "TXT", '"v"')
+        upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+        return upd
+
+    def test_a_prekey_may_last_a_week_past_the_daily_cap(self):
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_ttl=86400)
+        with server:
+            response = _send_update(
+                self._add_with_ttl(self.PREKEY_OWNER, self.WEEK), port
+            )
+        assert response.rcode() == dns.rcode.NOERROR
+        assert store.query_txt_record(self.PREKEY_OWNER) == ["v"]
+
+    def test_a_prekey_longer_than_a_week_is_refused(self):
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_ttl=86400)
+        with server:
+            response = _send_update(
+                self._add_with_ttl(self.PREKEY_OWNER, self.WEEK + 1), port
+            )
+        assert response.rcode() == dns.rcode.REFUSED
+        assert store.query_txt_record(self.PREKEY_OWNER) is None
+
+    @pytest.mark.parametrize(
+        "owner",
+        [
+            "foo.example.com",
+            "id-0123456789ab.example.com",
+            "x.prekeys.id-0123456789ab.example.com",
+            "prekeys.foo.example.com",
+        ],
+    )
+    def test_other_names_keep_the_daily_cap(self, owner):
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_ttl=86400)
+        with server:
+            week = _send_update(self._add_with_ttl(owner, self.WEEK), port)
+            day = _send_update(self._add_with_ttl(owner, 86400), port)
+        assert week.rcode() == dns.rcode.REFUSED
+        assert day.rcode() == dns.rcode.NOERROR
+
+    def test_a_higher_operator_cap_still_applies_to_prekeys(self):
+        """An operator cap above a week still applies to prekeys."""
+        store = InMemoryDNSStore()
+        server, port = self._server(store, update_max_ttl=30 * 86400)
+        with server:
+            response = _send_update(
+                self._add_with_ttl(self.PREKEY_OWNER, 20 * 86400), port
+            )
+        assert response.rcode() == dns.rcode.NOERROR
+
     def test_too_many_values_for_owner_refused(self):
         """update_max_values_per_name caps the multi-value RRset size
         per UPDATE message."""
