@@ -91,6 +91,11 @@ DEFAULT_CLAIM_MAX_TTL = 86_400
 DEFAULT_UPDATE_MAX_TTL = 86_400 * 7
 DEFAULT_UPDATE_MAX_VALUE_BYTES = 16_384
 DEFAULT_UPDATE_MAX_VALUES_PER_NAME = 256
+# A prekey may live a week even where the operator's cap is a day. Senders
+# need a prekey from a recipient who has not opened the app for a while;
+# without one they fall back to the long-term key and lose forward secrecy.
+PREKEY_MAX_TTL = 86_400 * 7
+_PREKEY_OWNER_RE = re.compile(r"prekeys\.id-[0-9a-f]{12}\.")
 # Served TTL for wall names, and how far ahead of our clock a post's
 # timestamp may be.
 DEFAULT_WALL_TTL = 300
@@ -120,6 +125,14 @@ def _normalize_zone(zone: str) -> str:
     """Lowercase, strip trailing dots — matches the way owner names land
     after ``dns.name.Name.to_text(omit_final_dot=True)``."""
     return (zone or "").strip().rstrip(".").lower()
+
+
+def _ttl_cap_for(owner: str, max_ttl: int) -> int:
+    """The longest TTL an UPDATE may give ``owner``. Prekey names get at
+    least ``PREKEY_MAX_TTL``; every other name gets the operator's cap."""
+    if _PREKEY_OWNER_RE.match(_normalize_zone(owner) + "."):
+        return max(max_ttl, PREKEY_MAX_TTL)
+    return max_ttl
 
 
 def is_wall_owner(owner: str, zone: str) -> bool:
@@ -775,7 +788,7 @@ class _DMPRequestHandler(socketserver.DatagramRequestHandler):
                 if len(value.encode("utf-8")) > max_value_bytes:
                     response.set_rcode(dns.rcode.REFUSED)
                     return response
-            if max_ttl > 0 and ttl > max_ttl:
+            if max_ttl > 0 and ttl > _ttl_cap_for(owner, max_ttl):
                 response.set_rcode(dns.rcode.REFUSED)
                 return response
             if max_values_per_name > 0 and not wall_packet and value is not None:
