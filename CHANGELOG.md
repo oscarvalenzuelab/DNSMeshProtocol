@@ -7,6 +7,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.7] — 2026-12-24 — Prekeys can last a week
+
 ### Changed
 - A prekey may now be published for up to seven days, even where the node caps other records at one day. A recipient who had not opened the app for a day used to have no prekeys left, so senders fell back to the long-term key and lost forward secrecy.
 
