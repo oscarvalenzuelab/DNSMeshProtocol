@@ -223,7 +223,8 @@ def test_a_redirect_does_not_prove_it_is_the_same_node(home, start_node, zone):
         def do_GET(self):  # noqa: N802
             self.send_response(302)
             self.send_header(
-                "Location", f"http://dmp.example.com:{api.port}{self.path}"
+                "Location",
+                f"http://dmp.example.com:{api.port}/v1/registration/challenge",
             )
             self.end_headers()
 
@@ -264,7 +265,7 @@ def test_missing_token_says_so_and_names_the_hosts(home, start_node, capsys):
     assert _publish() != 0
     err = capsys.readouterr().err
     assert "no token was sent" in err
-    assert "example.com" in err
+    assert f"there is none for example.com in {home / 'tokens'}" in err
     assert "elsewhere.example" in err
     assert f"`dnsmesh register --node example.com:{api.port} --scheme http`" in err
     assert "secret-value" not in err
