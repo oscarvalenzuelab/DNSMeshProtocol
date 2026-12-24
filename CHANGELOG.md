@@ -7,7 +7,10 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 
 ## [Unreleased]
 
+## [0.9.6] — 2026-12-23 — A prekey swap applies whole or not at all
+
 ### Fixed
+- One DNS UPDATE's deletes and adds now apply together or not at all, on the SQLite store, the in-memory store and a cluster writer. A prekey refresh is "delete the old set, add the new set". Applied one by one, a failure part way could leave a user with no prekeys, so senders fell back to the long-term key and lost forward secrecy. A failed batch answers SERVFAIL and changes nothing (#272).
 - `dnsmesh identity publish` now sends the token when you registered at one address of a node and your config publishes to its other one, such as `dmp.dnsmesh.io` and `dnsmesh.io`. It used to send none, and the node answered 401. `dnsmesh register` links the token to the address in your config only if the zone names that address in its signed DNS record and the address answers with the same node name. If you are affected, run `dnsmesh register` once more (#263).
 - When a publish gets a 401 because no token was sent, the error says so and shows the command that fixes it (#263).
 - `dnsmesh register --node host:port` saves the token instead of failing after the node issued it (#263).
