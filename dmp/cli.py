@@ -632,8 +632,8 @@ class _HttpWriter(DNSRecordWriter):
     """Publishes records via the node's HTTP API.
 
     M5.5 auto-attach: if ``token`` is None, fall back to a saved
-    per-node bearer at ``~/.dmp/tokens/<host>.json`` (written by
-    ``dnsmesh register``). An explicit ``token`` wins — operators who
+    per-node bearer (written by ``dnsmesh register``, see
+    ``dmp.client.node_tokens``). An explicit ``token`` wins — operators who
     hand out a shared ``DMP_OPERATOR_TOKEN`` keep using that path.
     """
 
@@ -649,6 +649,7 @@ class _HttpWriter(DNSRecordWriter):
         if not token:
             token = bearer_for_endpoint(self._endpoint)
         self._headers = {"Authorization": f"Bearer {token}"} if token else {}
+        self.sent_token = bool(token)
         # Diagnostics from the most recent call. The DNSRecordWriter
         # interface returns bool, which collapsed every failure mode
         # (auth scope, rate limit, backend down) into the same opaque
@@ -657,6 +658,11 @@ class _HttpWriter(DNSRecordWriter):
         # changing the abstract interface used by other backends.
         self.last_status: Optional[int] = None
         self.last_error: Optional[str] = None
+
+    def why_no_token(self) -> str:
+        from dmp.client.node_tokens import why_no_bearer
+
+        return why_no_bearer(self._endpoint)
 
     def _capture(self, r) -> None:
         self.last_status = r.status_code
@@ -712,6 +718,9 @@ def _publish_failure_msg(writer: DNSRecordWriter, name: str) -> str:
             " (per-user token may not own this record namespace; "
             "if you are the operator, retry with DMP_HTTP_TOKEN=<operator-token>)"
         )
+    if status == 401 and isinstance(writer, _HttpWriter) and not writer.sent_token:
+        # The node answers a missing token and a wrong one the same way.
+        msg += f". {writer.why_no_token()}"
     return msg
 
 
@@ -3766,6 +3775,63 @@ def _local_dns_target_responds(
     return _dmp_dns_signature_at(target[0], int(target[1]), timeout=2.0)
 
 
+def _endpoint_is_node(endpoint: str, node_name: str, scheme: str) -> bool:
+    """Whether ``endpoint`` is another address of the node called ``node_name``.
+
+    ``node_name`` is what the node calls itself in a registration challenge,
+    whichever address it is asked at. ``scheme`` is the one the user registered
+    over: after https, an answer over plain http proves nothing, because
+    anybody on the network could have given it. A redirect proves nothing
+    either: the token would go to the address that redirects.
+
+    An address can lie about its name, so this is only half of the check. See
+    ``_zone_names_endpoint`` for the other half.
+    """
+    import requests
+
+    url = _normalize_endpoint(endpoint)
+    if scheme == "https" and not url.lower().startswith("https://"):
+        return False
+    try:
+        r = requests.get(
+            f"{url}/v1/registration/challenge", timeout=10, allow_redirects=False
+        )
+        body = r.json() if r.status_code == 200 else None
+    except (requests.RequestException, ValueError, RecursionError):
+        return False
+    return isinstance(body, dict) and body.get("node") == node_name
+
+
+def _zone_names_endpoint(reader: DNSRecordReader, zone: str, endpoint: str) -> bool:
+    """Whether the DNS of ``zone`` says its node is reached at ``endpoint``.
+
+    Nodes publish a signed heartbeat with the address of their HTTP API in the
+    zone they serve. Only whoever runs the zone can put one there, so another
+    server cannot claim the token by pretending to be the node.
+    """
+    from dmp.client.node_tokens import origin_of
+    from dmp.core.heartbeat import HeartbeatRecord
+    from dmp.server.heartbeat_worker import heartbeat_rrset_name
+
+    try:
+        values = reader.query_txt_record(heartbeat_rrset_name(zone)) or []
+    except Exception:
+        # The reader can fail in many ways. None of them is a yes.
+        return False
+    origin = origin_of(endpoint)
+    for wire in values:
+        # A resolver may have cached the record, so its age is fine as long as
+        # it has not expired.
+        rec = HeartbeatRecord.parse_and_verify(wire, ts_skew_seconds=7 * 86400)
+        if rec is None or origin is None or origin_of(rec.endpoint) != origin:
+            continue
+        # Set when the node serves a zone. A record copied here from another
+        # zone does not speak for this one.
+        if rec.claim_provider_zone.lower() in ("", zone.lower()):
+            return True
+    return False
+
+
 def cmd_register(args: argparse.Namespace) -> int:
     """M5.5 phase 4: self-service registration for a per-user publish token.
 
@@ -3777,7 +3843,9 @@ def cmd_register(args: argparse.Namespace) -> int:
          local Ed25519 signing key (the same key that signs
          IdentityRecords — no new keypair needed).
       3. POST /v1/registration/confirm.
-      4. Save the returned token to ``~/.dmp/tokens/<node>.json``.
+      4. Save the returned token to ``<node>.json`` in the tokens dir. If
+         the config publishes to another address of the same node, note that
+         address in the file, so the token is found there too.
          Every subsequent ``dnsmesh identity publish`` / ``dnsmesh send`` /
          ``dnsmesh identity refresh-prekeys`` to this node will auto-
          attach it as a Bearer header.
@@ -3788,7 +3856,11 @@ def cmd_register(args: argparse.Namespace) -> int:
     """
     import requests
 
-    from dmp.client.node_tokens import save_token
+    from dmp.client.node_tokens import (
+        host_from_endpoint,
+        register_command,
+        save_token,
+    )
 
     cfg = _load_config()
     if not cfg.username:
@@ -3818,6 +3890,11 @@ def cmd_register(args: argparse.Namespace) -> int:
     if "://" in node_host:
         node_host = node_host.split("://", 1)[1]
     node_host = node_host.rstrip("/")
+    # Tokens are filed by hostname alone, without a port. Refuse a bad one
+    # here, before the node has issued a token that cannot be saved.
+    token_host = host_from_endpoint(node_host)
+    if token_host is None:
+        _die(1, f"--node {args.node!r} is not a usable hostname")
     base = f"{args.scheme}://{node_host}"
     try:
         r = requests.get(f"{base}/v1/registration/challenge", timeout=10)
@@ -3899,17 +3976,33 @@ def cmd_register(args: argparse.Namespace) -> int:
     if not isinstance(token, str) or not token:
         _die(2, f"confirm returned no token: {body!r}")
 
-    # Use the normalized hostname for the saved-token filename so a
-    # copy-pasted `--node https://dnsmesh.pro` saves to the same path
-    # as a bare `--node dnsmesh.pro` — and both match what the
-    # _HttpWriter looks up at publish time via bearer_for_endpoint().
-    path = save_token(
-        node_host,
-        token=token,
-        subject=body.get("subject", subject),
-        expires_at=body.get("expires_at"),
-        registered_spk=spk_hex,
+    def save(endpoints: Sequence[str]) -> Path:
+        return save_token(
+            token_host,
+            token=token,
+            subject=body.get("subject", subject),
+            expires_at=body.get("expires_at"),
+            registered_spk=spk_hex,
+            endpoints=endpoints,
+        )
+
+    # Save before anything else can fail: the node has already revoked the
+    # token this one replaces.
+    path = save([])
+    # The config may publish to another address of this node. All live nodes
+    # have two, such as dnsmesh.io and dmp.dnsmesh.io.
+    endpoint = _normalize_endpoint(cfg.endpoint or "")
+    endpoint_host = host_from_endpoint(endpoint)
+    elsewhere = endpoint_host is not None and endpoint_host != token_host
+    linked = (
+        elsewhere
+        and _zone_names_endpoint(
+            _make_reader(cfg), subject.rpartition("@")[2], endpoint
+        )
+        and _endpoint_is_node(endpoint, node_hostname, args.scheme)
     )
+    if linked:
+        save([endpoint])
     print(f"registered {subject} on {node_host}")
     print(f"  token saved to {path} (mode 0600)")
     if body.get("expires_at"):
@@ -3917,6 +4010,14 @@ def cmd_register(args: argparse.Namespace) -> int:
 
         ts = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(int(body["expires_at"])))
         print(f"  expires at {ts}")
+    if elsewhere and not linked:
+        print(
+            f"  note: your config publishes to {endpoint_host}, and it could not be "
+            f"confirmed that this is the same node. The token will not be sent to "
+            f"{endpoint_host}. If you publish there, run "
+            f"`{register_command(endpoint)}`."
+        )
+        return 0
     print(
         "  subsequent `dnsmesh identity publish` / `dnsmesh send` to this node "
         "will use this token automatically."

@@ -68,6 +68,17 @@ Every subsequent `dnsmesh identity publish`, `dnsmesh send`, and
 as the `Authorization: Bearer …` header. No env var to export, no
 flags to remember.
 
+A node can have two addresses, such as `dnsmesh.io` and `dmp.dnsmesh.io`.
+If your config publishes to a different address than the one you register
+at, `dnsmesh register` checks that both are the same node, and then the
+token works at both. The zone has to name that address in DNS, and the
+address has to answer with the same node name. If it cannot confirm that,
+it says so, and the token is only sent to the host you registered at.
+
+If you set `DMP_CONFIG_HOME` or `--config-home`, tokens are saved in the
+`tokens` directory inside it instead of `~/.dmp/tokens`. `DMP_TOKENS_HOME`
+overrides both.
+
 ## What can go wrong
 
 | CLI error | What happened | Fix |
@@ -76,6 +87,7 @@ flags to remember.
 | `did not accept the challenge request (404)` | Node doesn't have registration on, or isn't in multi-tenant mode. | Ask the operator to set `DMP_REGISTRATION_ENABLED=1` + `DMP_AUTH_MODE=multi-tenant`. |
 | `rate-limited (429)` | You hit the per-IP registration throttle (default 5 / hour). | Wait an hour, or ask the operator to loosen `DMP_REGISTRATION_ENDPOINT_RATE_PER_SEC`. |
 | `node rejected the signature (401)` | Your local Ed25519 key doesn't match what you claimed. Usually a wrong passphrase. | `dnsmesh identity show` — the `signing_pk` should match what you expected. |
+| `no token was sent` | There is no saved token for the address your config publishes to, or it has expired. | Run the `dnsmesh register --node …` command the error shows. |
 | `subject not in allowlist (403)` | The operator restricted self-service to specific domains, and yours isn't on the list. | Use `--subject alice@<allowed-domain>`, or ask the operator. |
 | `subject already held by a different key (409)` | Someone else registered that subject first, OR you registered previously on a different machine and this one has a different key. | Re-run on the machine that has the original passphrase, or ask the operator to revoke: `dnsmesh-node-admin token revoke <subject>`. |
 
