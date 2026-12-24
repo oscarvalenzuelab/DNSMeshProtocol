@@ -63,6 +63,33 @@ class InMemoryDNSStore(DNSRecordStore):
                 del self._records[name]
             return True
 
+    def apply_txt_ops(self, ops: List[Tuple[str, str, Optional[str], int]]) -> bool:
+        """Apply one UPDATE's ops all together or not at all.
+
+        Same contract as ``SqliteMailboxStore.apply_txt_ops``: deleting an
+        absent value is a no-op; any invalid op leaves the store unchanged.
+        """
+        now_s = int(time.time())
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            draft = {n: list(entries) for n, entries in self._records.items()}
+            for op, name, value, ttl in ops:
+                if op == "add" and value is not None:
+                    entries = draft.setdefault(name, [])
+                    entries[:] = [e for e in entries if e[0] != value]
+                    entries.append((value, now_s + int(ttl), now_ms))
+                elif op == "delete":
+                    if value is None:
+                        draft.pop(name, None)
+                    elif name in draft:
+                        draft[name] = [e for e in draft[name] if e[0] != value]
+                        if not draft[name]:
+                            del draft[name]
+                else:
+                    return False
+            self._records = draft
+        return True
+
     def query_txt_record(self, name: str) -> Optional[List[str]]:
         now = int(time.time())
         with self._lock:

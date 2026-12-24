@@ -23,6 +23,7 @@ same second.
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import sqlite3
 import time
@@ -31,6 +32,8 @@ from threading import RLock
 from typing import Iterable, List, Optional, Tuple
 
 from dmp.network.base import DNSRecordStore
+
+log = logging.getLogger(__name__)
 
 # The base schema only references columns that have existed in every
 # version of the store. The anti-entropy columns (stored_ts, value_hash)
@@ -265,6 +268,74 @@ class SqliteMailboxStore(DNSRecordStore):
                 else self._conn.execute("DELETE FROM records WHERE name = ?", (name,))
             )
             return cur.rowcount > 0
+
+    def apply_txt_ops(self, ops: List[Tuple[str, str, Optional[str], int]]) -> bool:
+        """Apply one UPDATE's ops as a single transaction.
+
+        ``ops`` are ``(op, name, value, ttl)`` with ``op`` ``"add"`` or
+        ``"delete"``. Deleting a value that is not there is a no-op. Any
+        invalid op or error rolls everything back and returns False, so a
+        replace can never leave a name half replaced or empty.
+        """
+        now_s = int(time.time())
+        now_ms = int(time.time() * 1000)
+        with self._lock:
+            try:
+                # Inside the try: a busy database can make BEGIN time out,
+                # and that is a failed UPDATE, not an exception.
+                self._conn.execute("BEGIN IMMEDIATE")
+                for op, name, value, ttl in ops:
+                    if op == "add" and value is not None:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO records "
+                            "(name, value, ttl, created_at, expires_at, "
+                            "stored_ts, value_hash) "
+                            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                            (
+                                name,
+                                value,
+                                int(ttl),
+                                now_s,
+                                now_s + int(ttl),
+                                now_ms,
+                                _hash_value(value),
+                            ),
+                        )
+                    elif op == "delete":
+                        if value is None:
+                            self._conn.execute(
+                                "DELETE FROM records WHERE name = ?", (name,)
+                            )
+                        else:
+                            self._conn.execute(
+                                "DELETE FROM records WHERE name = ? AND value = ?",
+                                (name, value),
+                            )
+                    else:
+                        raise ValueError(f"unusable op {op!r} for {name}")
+                self._conn.execute("COMMIT")
+            except Exception:
+                # COMMIT itself can fail (I/O error, disk full). Whatever
+                # failed, leave no transaction open: one left open would
+                # make every later UPDATE fail at BEGIN.
+                self._abandon_transaction()
+                return False
+        return True
+
+    def _abandon_transaction(self) -> None:
+        """Leave no transaction open after a failed batch, even if the
+        ROLLBACK statement itself fails."""
+        if not self._conn.in_transaction:
+            return
+        try:
+            self._conn.execute("ROLLBACK")
+        except Exception:
+            log.exception("ROLLBACK failed after a failed UPDATE batch")
+        if self._conn.in_transaction:
+            try:
+                self._conn.rollback()
+            except Exception:
+                log.exception("connection rollback failed; transaction left open")
 
     def query_txt_record(self, name: str) -> Optional[List[str]]:
         now = int(time.time())

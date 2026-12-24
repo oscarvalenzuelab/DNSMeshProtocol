@@ -1277,6 +1277,94 @@ class TestDnsUpdate:
         upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
         return upd
 
+    def _build_replace(self, owner: str, old: str, new_values, zone="example.com"):
+        upd = dns.update.UpdateMessage(zone)
+        name = dns.name.from_text(owner.rstrip(".") + ".")
+        upd.delete(name, "TXT", '"' + old + '"')
+        for v in new_values:
+            upd.add(name, 300, "TXT", '"' + v + '"')
+        upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+        return upd
+
+    def test_update_replace_is_atomic_on_failure(self):
+        """A replace whose batch apply fails leaves the old RRset whole."""
+
+        class FailingBatchStore(InMemoryDNSStore):
+            def apply_txt_ops(self, ops):
+                return False
+
+        store = FailingBatchStore()
+        store.publish_txt_record("pk.example.com", "a")
+        store.publish_txt_record("pk.example.com", "b")
+        server, port = self._server(store)
+        with server:
+            response = _send_update(
+                self._build_replace("pk.example.com", "a", ["c"]), port
+            )
+        assert response.rcode() == dns.rcode.SERVFAIL
+        assert sorted(store.query_txt_record("pk.example.com")) == ["a", "b"]
+
+    def test_whole_rrset_replace_rolls_back_in_a_real_database(self, tmp_path):
+        """The prekey refresh shape: delete the whole RRset, then add.
+        A real SQLite failure after the delete must leave both old values,
+        answer SERVFAIL, and the same UPDATE must succeed once it can."""
+        from dmp.storage.sqlite_store import SqliteMailboxStore
+
+        store = SqliteMailboxStore(str(tmp_path / "records.db"))
+        try:
+            store.publish_txt_record("pk.example.com", "a")
+            store.publish_txt_record("pk.example.com", "b")
+            store._conn.execute(
+                "CREATE TRIGGER boom BEFORE INSERT ON records "
+                "WHEN NEW.value = 'd' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+
+            def build():
+                upd = dns.update.UpdateMessage("example.com")
+                name = dns.name.from_text("pk.example.com.")
+                upd.delete(name, "TXT")
+                for v in ("c", "d"):
+                    upd.add(name, 300, "TXT", '"' + v + '"')
+                upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+                return upd
+
+            server, port = self._server(store)
+            with server:
+                response = _send_update(build(), port)
+                assert response.rcode() == dns.rcode.SERVFAIL
+                assert sorted(store.query_txt_record("pk.example.com")) == ["a", "b"]
+
+                store._conn.execute("DROP TRIGGER boom")
+                response = _send_update(build(), port)
+                assert response.rcode() == dns.rcode.NOERROR
+                assert sorted(store.query_txt_record("pk.example.com")) == ["c", "d"]
+        finally:
+            store.close()
+
+    def test_update_uses_batch_apply_when_available(self):
+        """A multi-op UPDATE reaches a batch-capable writer as one call."""
+
+        class CountingStore(InMemoryDNSStore):
+            calls = 0
+
+            def apply_txt_ops(self, ops):
+                type(self).calls += 1
+                return super().apply_txt_ops(ops)
+
+            def publish_txt_record(self, *a, **k):
+                raise AssertionError("per-op publish must not run")
+
+        store = CountingStore()
+        InMemoryDNSStore.publish_txt_record(store, "pk.example.com", "a")
+        server, port = self._server(store)
+        with server:
+            response = _send_update(
+                self._build_replace("pk.example.com", "a", ["c", "d"]), port
+            )
+        assert response.rcode() == dns.rcode.NOERROR
+        assert CountingStore.calls == 1
+        assert sorted(store.query_txt_record("pk.example.com")) == ["c", "d"]
+
     def test_signed_update_writes_record(self):
         """The happy path: TSIG-signed UPDATE → store gets the value
         and the response is NOERROR."""
@@ -1617,6 +1705,10 @@ class TestDnsUpdate:
         """
 
         class FailingDeletes(InMemoryDNSStore):
+            # This store opts out of batch apply so the test exercises the
+            # op-by-op path, which writers without one (FanoutWriter) take.
+            apply_txt_ops = None
+
             def delete_txt_record(self, name, value=None):
                 return False
 
