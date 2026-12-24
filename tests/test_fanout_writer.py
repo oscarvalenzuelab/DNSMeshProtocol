@@ -1052,3 +1052,53 @@ class TestCloseDrainsBeforeClosingWriters:
         assert "publish-done" in order
         assert "close" in order
         assert order.index("publish-done") < order.index("close")
+
+
+# --------------------------------------------------------------------------- apply_txt_ops
+
+
+class TestApplyTxtOps:
+    """A cluster writer applies one UPDATE's ops together on each node."""
+
+    def _stores(self):
+        from dmp.network.memory import InMemoryDNSStore
+
+        stores: dict = {}
+
+        def factory(node: ClusterNode):
+            stores.setdefault(node.node_id, InMemoryDNSStore())
+            return stores[node.node_id]
+
+        return stores, factory
+
+    def test_a_bad_batch_changes_no_node(self) -> None:
+        stores, factory = self._stores()
+        with FanoutWriter(_manifest(3), factory) as fw:
+            for s in stores.values():
+                s.publish_txt_record("prekeys.x", "a", ttl=60)
+            ok = fw.apply_txt_ops(
+                [
+                    ("delete", "prekeys.x", "a", 60),
+                    ("add", "prekeys.x", "b", 60),
+                    ("bogus", "prekeys.x", None, 60),
+                ]
+            )
+            assert ok is False
+            assert len(stores) == 3
+            for s in stores.values():
+                assert s.query_txt_record("prekeys.x") == ["a"]
+
+    def test_a_good_batch_replaces_on_every_node(self) -> None:
+        stores, factory = self._stores()
+        with FanoutWriter(_manifest(3), factory) as fw:
+            for s in stores.values():
+                s.publish_txt_record("prekeys.x", "a", ttl=60)
+            ok = fw.apply_txt_ops(
+                [("delete", "prekeys.x", "a", 60), ("add", "prekeys.x", "b", 60)]
+            )
+            assert ok is True
+            _poll_until(
+                lambda: all(
+                    s.query_txt_record("prekeys.x") == ["b"] for s in stores.values()
+                )
+            )

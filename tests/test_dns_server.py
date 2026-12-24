@@ -1304,6 +1304,43 @@ class TestDnsUpdate:
         assert response.rcode() == dns.rcode.SERVFAIL
         assert sorted(store.query_txt_record("pk.example.com")) == ["a", "b"]
 
+    def test_whole_rrset_replace_rolls_back_in_a_real_database(self, tmp_path):
+        """The prekey refresh shape: delete the whole RRset, then add.
+        A real SQLite failure after the delete must leave both old values,
+        answer SERVFAIL, and the same UPDATE must succeed once it can."""
+        from dmp.storage.sqlite_store import SqliteMailboxStore
+
+        store = SqliteMailboxStore(str(tmp_path / "records.db"))
+        try:
+            store.publish_txt_record("pk.example.com", "a")
+            store.publish_txt_record("pk.example.com", "b")
+            store._conn.execute(
+                "CREATE TRIGGER boom BEFORE INSERT ON records "
+                "WHEN NEW.value = 'd' BEGIN SELECT RAISE(ABORT, 'boom'); END"
+            )
+
+            def build():
+                upd = dns.update.UpdateMessage("example.com")
+                name = dns.name.from_text("pk.example.com.")
+                upd.delete(name, "TXT")
+                for v in ("c", "d"):
+                    upd.add(name, 300, "TXT", '"' + v + '"')
+                upd.use_tsig(_keyring(), keyname=dns.name.from_text("client."))
+                return upd
+
+            server, port = self._server(store)
+            with server:
+                response = _send_update(build(), port)
+                assert response.rcode() == dns.rcode.SERVFAIL
+                assert sorted(store.query_txt_record("pk.example.com")) == ["a", "b"]
+
+                store._conn.execute("DROP TRIGGER boom")
+                response = _send_update(build(), port)
+                assert response.rcode() == dns.rcode.NOERROR
+                assert sorted(store.query_txt_record("pk.example.com")) == ["c", "d"]
+        finally:
+            store.close()
+
     def test_update_uses_batch_apply_when_available(self):
         """A multi-op UPDATE reaches a batch-capable writer as one call."""
 

@@ -117,3 +117,55 @@ def test_sqlite_failed_commit_is_false_and_leaves_no_open_transaction(tmp_path):
     finally:
         s._conn = real
         s.close()
+
+
+class _FailingSql:
+    """Wraps a sqlite connection; statements named in ``fail`` raise."""
+
+    def __init__(self, real, fail):
+        self._real = real
+        self._fail = fail
+
+    def __getattr__(self, attr):
+        return getattr(self._real, attr)
+
+    def execute(self, sql, *args):
+        if sql.strip().upper() in self._fail:
+            raise RuntimeError(f"{sql} failed")
+        return self._real.execute(sql, *args)
+
+
+def test_sqlite_busy_begin_is_false_not_raised(tmp_path):
+    """A busy database can make BEGIN time out. That is a failed UPDATE
+    (False), not an exception out of the store."""
+    s = SqliteMailboxStore(str(tmp_path / "records.db"))
+    real = s._conn
+    try:
+        s.publish_txt_record("prekeys.x", "a", ttl=60)
+        s._conn = _FailingSql(real, {"BEGIN IMMEDIATE"})
+        assert s.apply_txt_ops([("add", "prekeys.x", "b", 60)]) is False
+        s._conn = real
+        assert s.query_txt_record("prekeys.x") == ["a"]
+    finally:
+        s._conn = real
+        s.close()
+
+
+def test_sqlite_failed_rollback_still_leaves_no_open_transaction(tmp_path):
+    """COMMIT fails and then the ROLLBACK statement fails too: the store
+    must still end outside a transaction, or every later UPDATE fails."""
+    s = SqliteMailboxStore(str(tmp_path / "records.db"))
+    real = s._conn
+    try:
+        s.publish_txt_record("prekeys.x", "a", ttl=60)
+        s._conn = _FailingSql(real, {"COMMIT", "ROLLBACK"})
+        ops = [("delete", "prekeys.x", "a", 60), ("add", "prekeys.x", "b", 60)]
+        assert s.apply_txt_ops(ops) is False
+        s._conn = real
+        assert not real.in_transaction
+        assert s.query_txt_record("prekeys.x") == ["a"]
+        assert s.apply_txt_ops(ops)
+        assert s.query_txt_record("prekeys.x") == ["b"]
+    finally:
+        s._conn = real
+        s.close()

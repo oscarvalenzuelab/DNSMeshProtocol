@@ -71,7 +71,7 @@ from concurrent.futures import (
     as_completed,
 )
 from dataclasses import dataclass
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from dmp.core.cluster import ClusterManifest, ClusterNode
 from dmp.network.base import DNSRecordWriter
@@ -595,3 +595,31 @@ class FanoutWriter(DNSRecordWriter):
 
     def delete_txt_record(self, name: str, value: Optional[str] = None) -> bool:
         return self._fanout(lambda w: w.delete_txt_record(name, value))
+
+    def apply_txt_ops(self, ops: List[Tuple[str, str, Optional[str], int]]) -> bool:
+        """Apply one UPDATE's ops on every node; True on quorum.
+
+        Each node applies the whole batch together when its writer can
+        (``apply_txt_ops``), so a node never ends half replaced. A node
+        writer without one gets the ops one by one, as before. Nodes are
+        not one transaction: on a missed quorum, nodes that took the batch
+        keep it, exactly as with a single publish.
+        """
+        batch = list(ops)
+
+        def run(w: DNSRecordWriter) -> bool:
+            apply = getattr(w, "apply_txt_ops", None)
+            if callable(apply):
+                return bool(apply(batch))
+            for op, name, value, ttl in batch:
+                if op == "add" and value is not None:
+                    ok = w.publish_txt_record(name, value, ttl)
+                elif op == "delete":
+                    ok = w.delete_txt_record(name, value)
+                else:
+                    ok = False
+                if not ok:
+                    return False
+            return True
+
+        return self._fanout(run)
