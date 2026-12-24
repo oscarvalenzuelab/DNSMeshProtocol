@@ -1961,7 +1961,9 @@ class TestDnsUpdate:
         store = InMemoryDNSStore()
         server, port = self._server(store, update_max_ttl=86400)
         with server:
-            response = _send_update(self._add_with_ttl(self.PREKEY_OWNER, self.WEEK), port)
+            response = _send_update(
+                self._add_with_ttl(self.PREKEY_OWNER, self.WEEK), port
+            )
         assert response.rcode() == dns.rcode.NOERROR
         assert store.query_txt_record(self.PREKEY_OWNER) == ["v"]
 
